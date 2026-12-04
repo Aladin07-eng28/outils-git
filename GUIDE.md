@@ -256,4 +256,4 @@ Pour ces exercices, travaille dans un fichier à part, par exemple `distant/exer
 
 - Coche chaque étape dans le `README.md` quand tu sais répondre à sa question.
 - Écris la fiche de chaque étape **avec tes propres mots** dans `principal/` ou `distant/`, sur le modèle de `01-commits.md`.
-- L'animation couvre pour l'instant l'étape 01 (commits et log). Elle sera enrichie au fil des étapes (branches, merge, rebase, remote…). En attendant, utilise Learn Git Branching pour la partie « Voir ».
+- L'animation couvre toute la partie 1 (commit, amend, branch, switch, checkout, HEAD détachée, merge, rebase, rebase -i, cherry-pick, reset, revert, reflog). Tape `help` pour la liste, et `undo` pour annuler une commande. Les commandes distantes (partie 2) arriveront dans une prochaine version.

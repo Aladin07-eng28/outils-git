@@ -256,4 +256,8 @@ Pour ces exercices, travaille dans un fichier à part, par exemple `distant/exer
 
 - Coche chaque étape dans le `README.md` quand tu sais répondre à sa question.
 - Écris la fiche de chaque étape **avec tes propres mots** dans `principal/` ou `distant/`, sur le modèle de `01-commits.md`.
-- L'animation couvre toute la partie 1 (commit, amend, branch, switch, checkout, HEAD détachée, merge, rebase, rebase -i, cherry-pick, reset, revert, reflog). Tape `help` pour la liste, et `undo` pour annuler une commande. Les commandes distantes (partie 2) arriveront dans une prochaine version.
+- L'animation couvre les deux parties :
+  - **local** : commit, amend, branch, switch, checkout, HEAD détachée, merge, rebase, rebase -i, cherry-pick, reset, revert, tag, describe, show, reflog ;
+  - **distant** : `git clone` fait apparaître origin (GitHub) à droite, puis fetch, pull, pull --rebase, push, push -u, push --force, push --delete, branches distantes `origin/…` (étiquettes orange). La commande `coequipier` simule un collègue qui pousse sur origin, pour t'entraîner aux push refusés et aux pull.
+- Tape `help` pour la liste complète, et `undo` pour annuler une commande.
+- Les commandes qui agissent sur les **fichiers** (`add`, `diff`, `stash`, `restore`…) ne se voient pas sur un graphe : l'animation te renvoie vers ton terminal pour celles-là.

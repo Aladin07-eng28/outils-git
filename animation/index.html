@@ -15,6 +15,8 @@
     --commit-stroke: #0f766e;
     --branch: #4ade80;
     --head: #a78bfa;
+    --remote: #fb923c;
+    --tag: #facc15;
     --error: #f87171;
     --prompt: #facc15;
   }
@@ -51,8 +53,15 @@
     color: var(--text); font: inherit; font-size: 14px;
   }
 
-  /* Graphe */
-  #graph-wrap { flex: 1; overflow: auto; display: flex; justify-content: center; }
+  /* Graphes */
+  #graphs { flex: 1; display: flex; min-width: 0; }
+  .pane { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .pane + .pane { border-left: 1px dashed var(--border); }
+  .pane h3 { margin: 0; padding: 8px 14px; font-size: 13px; color: var(--muted); font-weight: normal; }
+  .pane h3 b { color: var(--text); }
+  .scroll { flex: 1; overflow: auto; display: flex; justify-content: center; }
+  #pane-remote { display: none; background: #111c33; }
+  #pane-remote.on { display: flex; }
   svg { display: block; }
   .edge { stroke: var(--muted); stroke-width: 2.5; fill: none; }
   .edge.new { stroke-dasharray: 300; stroke-dashoffset: 300; animation: draw .5s ease forwards; }
@@ -64,6 +73,8 @@
   .label rect { rx: 6; stroke: #fff; stroke-width: 2; }
   .label.branch rect { fill: var(--branch); }
   .label.head rect { fill: var(--head); }
+  .label.remote rect { fill: var(--remote); stroke-dasharray: 4 3; }
+  .label.tag rect { fill: var(--tag); }
   .label text { fill: #0f172a; font-size: 13px; dominant-baseline: central; }
   @keyframes pop { from { transform: scale(0); } to { transform: scale(1); } }
   @keyframes draw { to { stroke-dashoffset: 0; } }
@@ -103,14 +114,23 @@
 <body>
 <header>
   <h1>outils-git</h1>
-  <span class="lesson">Partie 1 · Git en local — tape « help » pour voir toutes les commandes.</span>
+  <span class="lesson">Local + distant — tape « help » pour toutes les commandes, « git clone » pour faire apparaître le dépôt distant.</span>
 </header>
 <main>
   <section id="terminal">
     <div id="output"></div>
     <div id="prompt"><span>$</span><input id="cmd" autocomplete="off" spellcheck="false" autofocus placeholder="git commit"></div>
   </section>
-  <section id="graph-wrap"><svg id="graph"></svg></section>
+  <section id="graphs">
+    <div class="pane" id="pane-local">
+      <h3><b>Local</b> — ton PC</h3>
+      <div class="scroll"><svg id="svg-local"></svg></div>
+    </div>
+    <div class="pane" id="pane-remote">
+      <h3><b>origin</b> — GitHub</h3>
+      <div class="scroll"><svg id="svg-remote"></svg></div>
+    </div>
+  </section>
 </main>
 
 <div id="modal">
@@ -127,77 +147,90 @@
 
 <script>
 /* ============================================================
-   outils-git · visualiseur Git (partie locale)
-   Commandes : commit, commit --amend, log, status, branch,
-   switch, checkout, merge, rebase, rebase -i, cherry-pick,
-   reset, revert, reflog + help, clear, reset, undo
+   outils-git · visualiseur Git (local + distant)
    ============================================================ */
 
 const GAP_Y = 90, GAP_X = 150, MARGIN = 60, R = 24;
 
-let repo;
-let history = [];   // états précédents, pour « undo »
+/* ================= État ================= */
+// repo   : dépôt local (commits, branches, HEAD, tags, origin/*, upstreams, reflog)
+// remote : dépôt distant « origin » (null tant qu'on n'a pas fait git clone)
+let repo, remote, history = [];
 
-function freshRepo() {
-  return {
-    commits: { C0: { id: "C0", parents: [], msg: "Initial commit", depth: 0, lane: 0 } },
-    children: { C0: [] },
-    branches: { main: "C0" },
-    head: { type: "branch", name: "main" }, // ou { type: "detached", commit: "C3" }
-    next: 1,
-    lanes: 1,
-    reflog: ["C0 commit (initial): Initial commit"],
-  };
+function emptyRepo() {
+  return { commits: {}, children: {}, branches: {}, tags: {}, lanes: 0 };
+}
+
+function freshState() {
+  repo = emptyRepo();
+  insert(repo, "C0", [], "Initial commit");
+  repo.branches.main = "C0";
+  repo.head = { type: "branch", name: "main" };
+  repo.next = 1;
+  repo.remoteRefs = {};   // origin/main → id
+  repo.upstream = {};     // branche locale → branche distante suivie
+  repo.prev = null;       // pour « git switch - »
+  repo.reflog = ["C0 commit (initial): Initial commit"];
+  remote = null;
 }
 
 /* ================= Modèle ================= */
 
+// Ajoute un commit dans un dépôt et calcule sa position (profondeur + colonne)
+function insert(r, id, parents, msg) {
+  let depth = 0, lane;
+  if (parents.length) {
+    depth = Math.max(...parents.map(p => r.commits[p].depth)) + 1;
+    const p0 = r.commits[parents[0]];
+    lane = r.children[p0.id].length === 0 ? p0.lane : r.lanes++;
+  } else {
+    lane = r.lanes++;
+  }
+  r.commits[id] = { id, parents: [...parents], msg, depth, lane };
+  r.children[id] = [];
+  for (const p of parents) r.children[p].push(id);
+  return id;
+}
+
+function exists(id) { return repo.commits[id] || (remote && remote.commits[id]); }
+
+// Nouveau commit local. copyOf → nom C2', C2''…
+function makeCommit(parents, msg, copyOf) {
+  let id;
+  if (copyOf) { id = copyOf + "'"; while (exists(id)) id += "'"; }
+  else id = "C" + repo.next++;
+  return insert(repo, id, parents, msg);
+}
+
 function headCommit() {
   return repo.head.type === "branch" ? repo.branches[repo.head.name] : repo.head.commit;
 }
+function curName() { return repo.head.type === "branch" ? repo.head.name : "HEAD détachée"; }
+function where() { return repo.head.type === "branch" ? repo.head.name : "HEAD détachée (" + repo.head.commit + ")"; }
 
-function where() {
-  return repo.head.type === "branch" ? repo.head.name : "HEAD détachée (" + repo.head.commit + ")";
-}
-
-// Déplace HEAD (et la branche courante si on est sur une branche)
 function moveHead(id) {
   if (repo.head.type === "branch") repo.branches[repo.head.name] = id;
   else repo.head.commit = id;
 }
 
-// Crée un commit. copyOf permet de nommer les copies C2', C2''…
-function makeCommit(parents, msg, copyOf) {
-  let id;
-  if (copyOf) {
-    id = copyOf + "'";
-    while (repo.commits[id]) id += "'";
-  } else {
-    id = "C" + repo.next++;
-  }
-  const p0 = repo.commits[parents[0]];
-  const depth = Math.max(...parents.map(p => repo.commits[p].depth)) + 1;
-  const lane = repo.children[p0.id].length === 0 ? p0.lane : repo.lanes++;
-  repo.commits[id] = { id, parents, msg, depth, lane };
-  repo.children[id] = [];
-  for (const p of parents) repo.children[p].push(id);
-  return id;
+function setBranchHead(name) {
+  if (repo.head.type === "branch" && repo.head.name !== name) repo.prev = repo.head.name;
+  repo.head = { type: "branch", name };
 }
 
-function ancestors(id) {
+function ancestors(id, r = repo) {
   const seen = new Set(), stack = [id];
   while (stack.length) {
     const c = stack.pop();
-    if (seen.has(c)) continue;
+    if (seen.has(c) || !r.commits[c]) continue;
     seen.add(c);
-    stack.push(...repo.commits[c].parents);
+    stack.push(...r.commits[c].parents);
   }
   return seen;
 }
+function isAncestor(a, b, r = repo) { return ancestors(b, r).has(a); }
 
-function isAncestor(a, b) { return ancestors(b).has(a); }
-
-// Résout une référence : main, C3, C2', HEAD, avec suffixes ~N et ^N
+// Résout une référence : main, origin/main, v1, C3, C2', HEAD, avec ~N et ^N
 function resolve(ref) {
   const m = ref.match(/^([^~^]+)((?:[~^]\d*)*)$/);
   if (!m) return null;
@@ -205,7 +238,10 @@ function resolve(ref) {
   let id;
   if (base === "HEAD") id = headCommit();
   else if (repo.branches[base]) id = repo.branches[base];
+  else if (base.startsWith("origin/") && repo.remoteRefs[base.slice(7)]) id = repo.remoteRefs[base.slice(7)];
+  else if (repo.tags[base]) id = repo.tags[base];
   else if (repo.commits[base.toUpperCase()]) id = base.toUpperCase();
+  else if (repo.commits[base]) id = base;
   else return null;
   for (const [, op, num] of m[2].matchAll(/([~^])(\d*)/g)) {
     const n = num === "" ? 1 : parseInt(num, 10);
@@ -219,39 +255,137 @@ function resolve(ref) {
   return id;
 }
 
+function need(ref) {
+  const id = resolve(ref);
+  if (!id) throw new Error(`fatal: référence inconnue : '${ref}'`);
+  return id;
+}
+
 function refsOf(id) {
   const refs = [];
   if (repo.head.type === "detached" && repo.head.commit === id) refs.push("HEAD");
-  for (const [name, target] of Object.entries(repo.branches)) {
-    if (target !== id) continue;
-    const isHead = repo.head.type === "branch" && repo.head.name === name;
-    refs.push(isHead ? "HEAD -> " + name : name);
+  for (const [name, t] of Object.entries(repo.branches)) {
+    if (t !== id) continue;
+    refs.push(repo.head.type === "branch" && repo.head.name === name ? "HEAD -> " + name : name);
   }
+  for (const [name, t] of Object.entries(repo.remoteRefs)) if (t === id) refs.push("origin/" + name);
+  for (const [name, t] of Object.entries(repo.tags)) if (t === id) refs.push("tag: " + name);
   return refs;
 }
 
-// Commits atteignables depuis une branche ou HEAD (les autres sont grisés)
-function reachable() {
+function reachableLocal() {
+  const roots = [...Object.values(repo.branches), headCommit(), ...Object.values(repo.remoteRefs), ...Object.values(repo.tags)];
   const set = new Set();
-  for (const id of [...Object.values(repo.branches), headCommit()])
-    for (const a of ancestors(id)) set.add(a);
+  for (const id of roots) for (const a of ancestors(id)) set.add(a);
+  return set;
+}
+function reachableRemote() {
+  const set = new Set();
+  for (const id of Object.values(remote.branches)) for (const a of ancestors(id, remote)) set.add(a);
   return set;
 }
 
-// Commits à rejouer : dans « tip » mais pas dans « upstream », du plus ancien au plus récent
+// Commits de « tip » absents de « upstream », du plus ancien au plus récent (merges ignorés)
 function commitsToReplay(upstream, tip) {
   const base = ancestors(upstream);
   return [...ancestors(tip)]
-    .filter(id => !base.has(id) && repo.commits[id].parents.length === 1) // les merges sont ignorés
+    .filter(id => !base.has(id) && repo.commits[id].parents.length === 1)
     .sort((a, b) => repo.commits[a].depth - repo.commits[b].depth);
+}
+
+// Copie dans « to » les commits de « from » nécessaires pour avoir « tip »
+function transfer(from, to, tip) {
+  const missing = [...ancestors(tip, from)].filter(id => !to.commits[id])
+    .sort((a, b) => from.commits[a].depth - from.commits[b].depth);
+  for (const id of missing) insert(to, id, from.commits[id].parents, from.commits[id].msg);
+  return missing;
+}
+
+// Avance / retard par rapport à la branche distante suivie
+function trackingInfo() {
+  if (repo.head.type !== "branch") return "";
+  const up = repo.upstream[repo.head.name];
+  if (!up || !repo.remoteRefs[up]) return "";
+  const mine = ancestors(headCommit()), theirs = ancestors(repo.remoteRefs[up]);
+  const ahead = [...mine].filter(x => !theirs.has(x)).length;
+  const behind = [...theirs].filter(x => !mine.has(x)).length;
+  const o = "origin/" + up;
+  if (!ahead && !behind) return `\nTa branche est à jour avec '${o}'.`;
+  if (ahead && !behind) return `\nTa branche est en avance sur '${o}' de ${ahead} commit(s).\n  (utilise "git push" pour publier)`;
+  if (!ahead && behind) return `\nTa branche est en retard sur '${o}' de ${behind} commit(s).\n  (utilise "git pull" pour mettre à jour)`;
+  return `\nTa branche et '${o}' ont divergé : ${ahead} et ${behind} commit(s) différents.\n  (utilise "git pull" pour fusionner)`;
+}
+
+/* ================= Opérations réutilisables ================= */
+
+function doMerge(target, label, noFF) {
+  const cur = headCommit();
+  if (isAncestor(target, cur)) return "Déjà à jour.";
+  if (isAncestor(cur, target) && !noFF) {
+    moveHead(target);
+    return `Mise à jour ${cur}..${target}\nAvance rapide (fast-forward) : aucun nouveau commit.`;
+  }
+  const id = makeCommit([cur, target], `Merge ${label} into ${curName()}`);
+  moveHead(id);
+  return `Commit de merge ${id} créé (2 parents : ${cur} et ${target}).`;
+}
+
+function doRebase(upstream) {
+  const cur = headCommit();
+  if (isAncestor(upstream, cur)) return `La branche courante ${where()} est à jour.`;
+  if (isAncestor(cur, upstream)) { moveHead(upstream); return `Avance rapide de ${where()} vers ${upstream}.`; }
+  let base = upstream;
+  const list = commitsToReplay(upstream, cur);
+  const copies = list.map(id => (base = makeCommit([base], repo.commits[id].msg, id)));
+  moveHead(base);
+  return `Rebase réussi : ${list.join(", ")} rejoués par-dessus ${upstream} → ${copies.join(", ")}.\nLes originaux deviennent gris : plus aucune référence ne pointe dessus.`;
+}
+
+function needRemote() {
+  if (!remote) throw new Error("fatal: aucun dépôt distant. Tape d'abord « git clone ».");
+}
+
+function doFetch(only, prune) {
+  needRemote();
+  const names = only ? [only] : Object.keys(remote.branches);
+  const lines = [];
+  for (const b of names) {
+    if (!remote.branches[b]) throw new Error(`fatal: la branche '${b}' n'existe pas sur origin.`);
+    const got = transfer(remote, repo, remote.branches[b]);
+    const old = repo.remoteRefs[b];
+    repo.remoteRefs[b] = remote.branches[b];
+    if (old !== remote.branches[b]) lines.push(`   ${old || "(nouvelle)"}..${remote.branches[b]}  ${b} -> origin/${b}` + (got.length ? `  (+${got.join(", ")})` : ""));
+  }
+  if (prune) for (const b of Object.keys(repo.remoteRefs))
+    if (!remote.branches[b]) { delete repo.remoteRefs[b]; lines.push(` - [supprimée] origin/${b}`); }
+  return lines.length ? "Depuis origin\n" + lines.join("\n") : "Rien de nouveau sur origin.";
+}
+
+function doPush(src, dst, force, setUp) {
+  needRemote();
+  const local = need(src);
+  const theirs = remote.branches[dst];
+  if (theirs === local) return "Tout est à jour (Everything up-to-date).";
+  if (theirs && !force && !(repo.commits[theirs] && isAncestor(theirs, local))) {
+    throw new Error(`! [rejected]  ${src} -> ${dst} (fetch first)\nerror: origin contient des commits que tu n'as pas.\nhint: fais d'abord « git pull » (ou fetch + merge/rebase), puis repousse.`);
+  }
+  const sent = transfer(repo, remote, local);
+  remote.branches[dst] = local;
+  repo.remoteRefs[dst] = local;
+  if (setUp && repo.branches[src]) repo.upstream[src] = dst;
+  return `Vers origin\n   ${theirs || "[nouvelle branche]"}${theirs ? ".." : " "}${local}  ${src} -> ${dst}`
+    + (force && theirs ? "  (forcé : l'historique distant a été écrasé)" : "")
+    + (sent.length ? `\nCommits envoyés : ${sent.join(", ")}` : "")
+    + (setUp ? `\nLa branche '${src}' suit maintenant 'origin/${dst}'.` : "");
 }
 
 /* ================= Rendu ================= */
 
-const svg = document.getElementById("graph");
 const NS = "http://www.w3.org/2000/svg";
-const labelPos = {};
-let lastIds = new Set(Object.keys({}));
+const views = {
+  local:  { svg: document.getElementById("svg-local"),  labels: {}, seen: new Set() },
+  remote: { svg: document.getElementById("svg-remote"), labels: {}, seen: new Set() },
+};
 
 function el(tag, attrs = {}, parent) {
   const e = document.createElementNS(NS, tag);
@@ -259,75 +393,78 @@ function el(tag, attrs = {}, parent) {
   if (parent) parent.appendChild(e);
   return e;
 }
+function pos(c) { return { x: MARGIN + 40 + c.lane * GAP_X, y: MARGIN + c.depth * GAP_Y }; }
 
-function pos(c) {
-  return { x: MARGIN + 40 + c.lane * GAP_X, y: MARGIN + c.depth * GAP_Y };
-}
-
-function render() {
+function draw(view, r, live, labels) {
+  const svg = view.svg;
   svg.innerHTML = "";
-  const all = Object.values(repo.commits);
-  const live = reachable();
-  const isNew = id => !lastIds.has(id);
-  const maxDepth = Math.max(...all.map(c => c.depth));
-  svg.setAttribute("width", MARGIN * 2 + 40 + (repo.lanes - 1) * GAP_X + 170);
+  const all = Object.values(r.commits);
+  const isNew = id => !view.seen.has(id);
+  const maxDepth = Math.max(0, ...all.map(c => c.depth));
+  svg.setAttribute("width", MARGIN * 2 + 40 + Math.max(0, r.lanes - 1) * GAP_X + 190);
   svg.setAttribute("height", MARGIN * 2 + maxDepth * GAP_Y + 30);
 
   const defs = el("defs", {}, svg);
-  const marker = el("marker", { id: "arrow", viewBox: "0 0 10 10", refX: 9, refY: 5,
+  const marker = el("marker", { id: "arrow-" + svg.id, viewBox: "0 0 10 10", refX: 9, refY: 5,
     markerWidth: 6, markerHeight: 6, orient: "auto-start-reverse" }, defs);
   el("path", { d: "M0,0 L10,5 L0,10 z", fill: "#94a3b8" }, marker);
 
-  // Arêtes : de l'enfant vers le parent
-  for (const c of all) {
-    for (const pid of c.parents) {
-      const a = pos(c), b = pos(repo.commits[pid]);
-      const y1 = a.y - R, y2 = b.y + R + 4;
-      const d = a.x === b.x
-        ? `M${a.x},${y1} L${b.x},${y2}`
-        : `M${a.x},${y1} C${a.x},${y1 - GAP_Y / 2} ${b.x},${y2 + GAP_Y / 2} ${b.x},${y2}`;
-      const cls = "edge" + (isNew(c.id) ? " new" : "") + (live.has(c.id) ? "" : " orphan");
-      el("path", { d, class: cls, "marker-end": "url(#arrow)" }, svg);
-    }
+  for (const c of all) for (const pid of c.parents) {
+    const a = pos(c), b = pos(r.commits[pid]);
+    const y1 = a.y - R, y2 = b.y + R + 4;
+    const d = a.x === b.x ? `M${a.x},${y1} L${b.x},${y2}`
+      : `M${a.x},${y1} C${a.x},${y1 - GAP_Y / 2} ${b.x},${y2 + GAP_Y / 2} ${b.x},${y2}`;
+    el("path", { d, class: "edge" + (isNew(c.id) ? " new" : "") + (live.has(c.id) ? "" : " orphan"),
+      "marker-end": `url(#arrow-${svg.id})` }, svg);
   }
 
-  // Commits
   for (const c of all) {
     const p = pos(c);
-    const cls = "node" + (isNew(c.id) ? " new" : "") + (live.has(c.id) ? "" : " orphan");
-    const g = el("g", { class: cls }, svg);
+    const g = el("g", { class: "node" + (isNew(c.id) ? " new" : "") + (live.has(c.id) ? "" : " orphan") }, svg);
     el("circle", { cx: p.x, cy: p.y, r: R }, g);
-    const t = el("text", { x: p.x, y: p.y }, g);
-    t.textContent = c.id;
+    el("text", { x: p.x, y: p.y }, g).textContent = c.id;
     el("title", {}, g).textContent = c.msg;
   }
 
-  // Étiquettes : branches + HEAD détachée
+  const stack = {};
+  for (const l of labels) {
+    const p = pos(r.commits[l.id]);
+    const n = stack[l.id] = (stack[l.id] || 0) + 1;
+    const target = { x: p.x + R + 12, y: p.y - 14 + (n - 1) * 30 };
+    const from = view.labels[l.key] || target;
+    const g = el("g", { class: "label " + l.cls }, svg);
+    g.style.transform = `translate(${from.x}px, ${from.y}px)`;
+    el("rect", { x: 0, y: 0, width: l.text.length * 8.2 + 16, height: 26 }, g);
+    el("text", { x: 8, y: 13 }, g).textContent = l.text;
+    view.labels[l.key] = target;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      g.style.transform = `translate(${target.x}px, ${target.y}px)`;
+    }));
+  }
+  for (const key of Object.keys(view.labels)) if (!labels.some(l => l.key === key)) delete view.labels[key];
+  view.seen = new Set(Object.keys(r.commits));
+}
+
+function render() {
   const labels = Object.entries(repo.branches).map(([name, id]) => ({
     key: "b:" + name, id, cls: "branch",
     text: name + (repo.head.type === "branch" && repo.head.name === name ? "*" : ""),
   }));
   if (repo.head.type === "detached") labels.push({ key: "HEAD", id: repo.head.commit, cls: "head", text: "HEAD" });
+  for (const [name, id] of Object.entries(repo.remoteRefs)) labels.push({ key: "r:" + name, id, cls: "remote", text: "origin/" + name });
+  for (const [name, id] of Object.entries(repo.tags)) labels.push({ key: "t:" + name, id, cls: "tag", text: name });
+  draw(views.local, repo, reachableLocal(), labels);
 
-  const stack = {};
-  for (const l of labels) {
-    const p = pos(repo.commits[l.id]);
-    const n = stack[l.id] = (stack[l.id] || 0) + 1;
-    const target = { x: p.x + R + 12, y: p.y - 14 + (n - 1) * 30 };
-    const from = labelPos[l.key] || target;
-    const g = el("g", { class: "label " + l.cls }, svg);
-    g.style.transform = `translate(${from.x}px, ${from.y}px)`;
-    el("rect", { x: 0, y: 0, width: l.text.length * 8.2 + 16, height: 26 }, g);
-    el("text", { x: 8, y: 13 }, g).textContent = l.text;
-    labelPos[l.key] = target;
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      g.style.transform = `translate(${target.x}px, ${target.y}px)`;
-    }));
+  const pane = document.getElementById("pane-remote");
+  if (remote) {
+    pane.classList.add("on");
+    const rl = Object.entries(remote.branches).map(([name, id]) => ({ key: "b:" + name, id, cls: "branch", text: name }));
+    draw(views.remote, remote, reachableRemote(), rl);
+  } else {
+    pane.classList.remove("on");
+    views.remote.seen = new Set();
+    views.remote.labels = {};
   }
-  for (const key of Object.keys(labelPos))
-    if (!labels.some(l => l.key === key)) delete labelPos[key];
-
-  lastIds = new Set(Object.keys(repo.commits));
 }
 
 /* ================= Terminal ================= */
@@ -344,68 +481,97 @@ function print(text, cls) {
   out.appendChild(div);
   out.scrollTop = out.scrollHeight;
 }
-
 function escapeHtml(s) {
   return s.replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]);
 }
 
-function printLog(oneline) {
+function printLog(ids, oneline) {
   const div = document.createElement("div");
   div.className = "log";
-  let id = headCommit();
-  while (id) {
+  for (const id of ids) {
     const c = repo.commits[id];
     const refs = refsOf(id);
     const hash = `<span class="hash">${c.id}</span>`;
     const ref = refs.length ? ` <span class="ref">(${refs.join(", ")})</span>` : "";
     const merge = c.parents.length > 1 ? `Merge: ${c.parents.join(" ")}\n    ` : "";
-    div.innerHTML += oneline
-      ? `${hash}${ref} ${escapeHtml(c.msg)}\n`
-      : `commit ${hash}${ref}\n    ${merge}${escapeHtml(c.msg)}\n\n`;
-    id = c.parents[0];
+    div.innerHTML += oneline ? `${hash}${ref} ${escapeHtml(c.msg)}\n` : `commit ${hash}${ref}\n    ${merge}${escapeHtml(c.msg)}\n\n`;
   }
   out.appendChild(div);
   out.scrollTop = out.scrollHeight;
 }
+function firstParentChain(id) { const l = []; while (id) { l.push(id); id = repo.commits[id].parents[0]; } return l; }
 
 const HELP = `— Commits et historique —
-  git commit [-m "msg"]        crée un commit
-  git commit --amend           remplace le dernier commit
-  git log [--oneline]          historique depuis HEAD
-  git status                   où suis-je ?
-  git reflog                   tous les déplacements de HEAD
+  git commit [-m "msg"] [-a]     crée un commit
+  git commit --amend [-m "msg"]  remplace le dernier commit
+  git log [--oneline] [--all]    historique
+  git show [ref]                 détail d'un commit
+  git status                     où suis-je ? (avance/retard)
+  git reflog                     tous les déplacements de HEAD
 
 — Branches et HEAD —
-  git branch                   liste les branches
-  git branch nom [ref]         crée une branche
-  git branch -f nom ref        déplace une branche de force
-  git branch -d nom            supprime une branche
-  git switch nom               bascule sur une branche
-  git switch -c nom [ref]      crée + bascule
-  git switch --detach ref      détache HEAD
-  git checkout nom|ref         ancienne syntaxe (branche ou commit)
-  git checkout -b nom [ref]    ancienne syntaxe de switch -c
+  git branch [-a | -r]           liste les branches
+  git branch nom [ref]           crée une branche
+  git branch -f nom ref          déplace une branche
+  git branch -m ancien nouveau   renomme
+  git branch -d nom              supprime
+  git branch -u origin/x         suit une branche distante
+  git switch nom | -             bascule (- = branche précédente)
+  git switch -c nom [ref]        crée + bascule
+  git switch --detach ref        détache HEAD
+  git checkout nom|ref           ancienne syntaxe
+  git checkout -b nom [ref]      ancienne syntaxe de switch -c
 
 — Combiner —
-  git merge ref                fusionne ref dans la branche courante
-  git rebase ref               rejoue tes commits par-dessus ref
-  git rebase ref branche       idem, depuis « branche »
-  git rebase -i ref            rebase interactif (fenêtre)
-  git cherry-pick ref [ref…]   copie des commits ici
+  git merge ref [--no-ff]        fusionne
+  git rebase ref [branche]       rejoue tes commits sur ref
+  git rebase -i ref              rebase interactif (fenêtre)
+  git cherry-pick ref [ref…]     copie des commits
+  git cherry-pick A..B           copie les commits de B absents de A
 
 — Annuler —
-  git reset [--soft|--mixed|--hard] ref   recule la branche
-  git revert ref               nouveau commit qui annule ref
+  git reset [--soft|--mixed|--hard] ref
+  git revert ref [ref…]          commits qui annulent
+
+— Tags —
+  git tag                        liste
+  git tag nom [ref]              crée un tag
+  git tag -d nom                 supprime
+  git describe [ref]             position par rapport au tag le plus proche
+
+— Distant (origin = GitHub) —
+  git clone                      crée origin à partir de ton dépôt
+  git remote -v                  affiche origin
+  git fetch [origin [branche]] [--prune]
+  git pull [--rebase]            fetch + merge (ou rebase)
+  git push                       envoie la branche suivie
+  git push -u origin branche     envoie + suit
+  git push origin src:dst        envoie src vers la branche dst
+  git push --force               écrase origin (dangereux !)
+  git push origin --delete nom   supprime une branche distante
+  coequipier [branche] [n]       simule n commits d'un collègue sur origin
+                                 (= git fakeTeamwork)
 
 — Références —
-  main, C2, C2', HEAD, HEAD~2, main^, C5^2
+  main, origin/main, v1, C2, C2', HEAD, HEAD~2, main^, C5^2
 
 — Outils —
   undo    annule la dernière commande
-  reset   recommence depuis C0
+  reset   recommence depuis zéro
   clear   vide le terminal`;
 
-/* ================= Commandes ================= */
+// Commandes qui agissent sur les fichiers : pas de graphe à montrer
+const FILE_CMDS = {
+  add: "ajoute des fichiers à l'index (zone de staging)",
+  rm: "supprime un fichier du suivi", mv: "renomme un fichier suivi",
+  restore: "restaure le contenu d'un fichier", diff: "montre les lignes modifiées",
+  stash: "met de côté des modifications non commitées", clean: "supprime les fichiers non suivis",
+  blame: "montre qui a écrit chaque ligne", grep: "cherche dans les fichiers suivis",
+  init: "crée un dépôt (ici il existe déjà : tape « reset » pour recommencer)",
+  config: "règle Git (nom, email, éditeur…)", bisect: "cherche le commit qui a introduit un bug",
+};
+
+/* ================= Exécution ================= */
 
 function run(line) {
   const raw = line.trim().replace(/\s+/g, " ");
@@ -414,92 +580,125 @@ function run(line) {
 
   if (raw === "help") return print(HELP, "info");
   if (raw === "clear") { out.innerHTML = ""; return; }
-  if (raw === "reset") {
-    history = []; repo = freshRepo(); render();
-    return print("Dépôt remis à zéro.", "info");
-  }
+  if (raw === "reset") { history = []; freshState(); render(); return print("Tout est remis à zéro.", "info"); }
   if (raw === "undo") {
     if (!history.length) return print("Rien à annuler.", "err");
-    repo = history.pop(); render();
+    ({ repo, remote } = history.pop());
+    render();
     return print("Dernière commande annulée.", "info");
   }
 
-  const snapshot = JSON.stringify(repo);
+  const snap = JSON.stringify({ repo, remote });
   const before = headCommit();
   let result;
-  try {
-    result = execute(raw);
-  } catch (e) {
-    result = { err: e.message };
-  }
+  try { result = execute(raw); } catch (e) { result = { err: e.message }; }
   if (result && result.err) {
-    repo = JSON.parse(snapshot); // une erreur ne modifie rien
+    ({ repo, remote } = JSON.parse(snap));
     return print(result.err, "err");
   }
-  if (JSON.stringify(repo) !== snapshot) {
-    history.push(JSON.parse(snapshot));
-    if (headCommit() !== before || (result && result.reflog)) {
-      repo.reflog.unshift(`${headCommit()} ${raw.replace(/^git /, "")}`);
-    }
+  if (JSON.stringify({ repo, remote }) !== snap) {
+    history.push(JSON.parse(snap));
+    if (headCommit() !== before || (result && result.moved)) repo.reflog.unshift(`${headCommit()} ${raw.replace(/^git /, "")}`);
     render();
   }
   if (result && result.out) print(result.out, "info");
 }
 
-function need(ref) {
-  const id = resolve(ref);
-  if (!id) throw new Error(`fatal: référence inconnue : '${ref}'`);
-  return id;
-}
-
 function execute(raw) {
   let m;
 
+  /* ----- coéquipier (simulation) ----- */
+  if ((m = raw.match(/^(?:coequipier|git fakeTeamwork)(?: (\S+))?(?: (\d+))?$/))) {
+    needRemote();
+    let [, b, n] = m;
+    if (b && /^\d+$/.test(b)) { n = b; b = undefined; }
+    b = b || "main"; n = parseInt(n || "1", 10);
+    if (!remote.branches[b]) return { err: `La branche '${b}' n'existe pas sur origin.` };
+    const ids = [];
+    for (let i = 0; i < n; i++) {
+      const id = insert(remote, "C" + repo.next++, [remote.branches[b]], "Travail du coéquipier");
+      remote.branches[b] = id; ids.push(id);
+    }
+    return { out: `Un coéquipier a poussé ${ids.join(", ")} sur origin/${b}.\nTon dépôt local ne le sait pas encore : regarde origin/${b} chez toi, puis fais « git fetch ».` };
+  }
+
+  if (!raw.startsWith("git ")) return { err: `Commande non reconnue : « ${raw} ». Tape « help ».` };
+
   /* ----- commit ----- */
-  if (raw === "git commit --amend" || (m = raw.match(/^git commit --amend -m ?(["'])(.*)\1$/))) {
+  if ((m = raw.match(/^git commit --amend(?: -m ?(["'])(.*)\1)?$/))) {
     const old = repo.commits[headCommit()];
     if (!old.parents.length) return { err: "Impossible de modifier le commit initial dans cette animation." };
-    const id = makeCommit(old.parents, m ? m[2] : old.msg, old.id);
+    const id = makeCommit(old.parents, m[2] || old.msg, old.id);
     moveHead(id);
-    return { out: `[${repo.head.type === "branch" ? repo.head.name : "HEAD détachée"} ${id}] ${repo.commits[id].msg}\n${old.id} a été remplacé par ${id} (le parent est le même).` };
+    return { out: `[${curName()} ${id}] ${repo.commits[id].msg}\n${old.id} a été remplacé par ${id} (même parent).` };
   }
   if ((m = raw.match(/^git commit(?: -a)?(?: -a?m ?(["'])(.*)\1)?$/))) {
     const msg = m[2] || "Commit " + repo.next;
     const id = makeCommit([headCommit()], msg);
     moveHead(id);
-    return { out: `[${repo.head.type === "branch" ? repo.head.name : "HEAD détachée"} ${id}] ${msg}` };
+    return { out: `[${curName()} ${id}] ${msg}` };
   }
 
   /* ----- lecture ----- */
-  if (raw === "git log") return printLog(false);
-  if (raw === "git log --oneline") return printLog(true);
+  if ((m = raw.match(/^git log((?: --oneline| --all| --graph)*)$/))) {
+    const opts = m[1];
+    let ids = firstParentChain(headCommit());
+    if (opts.includes("--all")) ids = [...reachableLocal()].sort((a, b) => repo.commits[b].depth - repo.commits[a].depth);
+    printLog(ids, opts.includes("--oneline"));
+    return {};
+  }
+  if ((m = raw.match(/^git show(?: (\S+))?$/))) {
+    const c = repo.commits[m[1] ? need(m[1]) : headCommit()];
+    const refs = refsOf(c.id);
+    return { out: `commit ${c.id}${refs.length ? " (" + refs.join(", ") + ")" : ""}\nParent(s) : ${c.parents.join(", ") || "aucun (commit initial)"}\n\n    ${c.msg}` };
+  }
   if (raw === "git status") {
-    return { out: (repo.head.type === "branch" ? "Sur la branche " + repo.head.name : "HEAD détachée sur " + repo.head.commit)
-      + "\nrien à valider, la copie de travail est propre" };
+    const st = repo.head.type === "branch" ? "Sur la branche " + repo.head.name : "HEAD détachée sur " + repo.head.commit;
+    return { out: st + trackingInfo() + "\n\nrien à valider, la copie de travail est propre" };
   }
   if (raw === "git reflog") {
     return { out: repo.reflog.map((l, i) => { const [id, ...rest] = l.split(" "); return `${id} HEAD@{${i}}: ${rest.join(" ")}`; }).join("\n") };
   }
 
   /* ----- branch ----- */
-  if (raw === "git branch") {
-    return { out: Object.keys(repo.branches).sort()
-      .map(n => (repo.head.type === "branch" && repo.head.name === n ? "* " : "  ") + n).join("\n") };
+  if ((m = raw.match(/^git branch(?: (-a|-r|-vv))?$/))) {
+    const local = Object.keys(repo.branches).sort().map(n => {
+      const star = repo.head.type === "branch" && repo.head.name === n ? "* " : "  ";
+      const up = m[1] === "-vv" && repo.upstream[n] ? `  [origin/${repo.upstream[n]}]` : "";
+      return star + n + up;
+    });
+    const rem = Object.keys(repo.remoteRefs).sort().map(n => "  remotes/origin/" + n);
+    return { out: (m[1] === "-r" ? rem : m[1] === "-a" ? [...local, ...rem] : local).join("\n") || "(aucune)" };
   }
   if ((m = raw.match(/^git branch -[dD] (\S+)$/))) {
     const name = m[1];
     if (!repo.branches[name]) return { err: `error: branche '${name}' introuvable.` };
-    if (repo.head.type === "branch" && repo.head.name === name)
-      return { err: `error: impossible de supprimer la branche '${name}' : tu es dessus.` };
-    delete repo.branches[name];
-    return { out: `Branche ${name} supprimée. Ses commits restent, mais s'ils ne sont plus atteignables, ils deviennent gris.` };
+    if (repo.head.type === "branch" && repo.head.name === name) return { err: `error: impossible de supprimer '${name}' : tu es dessus.` };
+    delete repo.branches[name]; delete repo.upstream[name];
+    return { out: `Branche ${name} supprimée. Les commits qui ne sont plus atteignables deviennent gris.` };
+  }
+  if ((m = raw.match(/^git branch -m (\S+)(?: (\S+))?$/))) {
+    let [, a, b] = m;
+    if (!b) { if (repo.head.type !== "branch") return { err: "fatal: pas sur une branche." }; b = a; a = repo.head.name; }
+    if (!repo.branches[a]) return { err: `error: branche '${a}' introuvable.` };
+    if (repo.branches[b]) return { err: `fatal: une branche nommée '${b}' existe déjà` };
+    repo.branches[b] = repo.branches[a]; delete repo.branches[a];
+    if (repo.upstream[a]) { repo.upstream[b] = repo.upstream[a]; delete repo.upstream[a]; }
+    if (repo.head.type === "branch" && repo.head.name === a) repo.head.name = b;
+    return { out: `Branche '${a}' renommée en '${b}'.` };
+  }
+  if ((m = raw.match(/^git branch (?:-u|--set-upstream-to=?) ?origin\/(\S+)(?: (\S+))?$/))) {
+    const b = m[2] || (repo.head.type === "branch" ? repo.head.name : null);
+    if (!b || !repo.branches[b]) return { err: "fatal: branche locale introuvable." };
+    if (!repo.remoteRefs[m[1]]) return { err: `fatal: origin/${m[1]} n'existe pas (as-tu fait git fetch ?)` };
+    repo.upstream[b] = m[1];
+    return { out: `La branche '${b}' suit maintenant 'origin/${m[1]}'.` };
   }
   if ((m = raw.match(/^git branch (-f )?(\S+)(?: (\S+))?$/))) {
     const [, force, name, start] = m;
     if (name.startsWith("-")) return { err: `Option non gérée : ${name}` };
     if (repo.branches[name] && !force) return { err: `fatal: une branche nommée '${name}' existe déjà` };
-    if (force && repo.head.type === "branch" && repo.head.name === name)
-      return { err: `fatal: impossible de forcer la mise à jour de la branche courante '${name}'` };
+    if (force && repo.head.type === "branch" && repo.head.name === name) return { err: `fatal: impossible de forcer la branche courante '${name}'` };
     const target = start ? need(start) : headCommit();
     repo.branches[name] = target;
     return { out: force ? `Branche '${name}' déplacée sur ${target}.` : `Branche '${name}' créée sur ${target}. Tu es toujours sur ${where()}.` };
@@ -510,107 +709,181 @@ function execute(raw) {
     const [, name, start] = m;
     if (repo.branches[name]) return { err: `fatal: une branche nommée '${name}' existe déjà` };
     repo.branches[name] = start ? need(start) : headCommit();
-    repo.head = { type: "branch", name };
-    return { out: `Basculement sur la nouvelle branche '${name}'`, reflog: true };
+    if (start && start.startsWith("origin/")) repo.upstream[name] = start.slice(7);
+    setBranchHead(name);
+    return { out: `Basculement sur la nouvelle branche '${name}'`, moved: true };
   }
   if ((m = raw.match(/^git (switch|checkout) (--detach )?(\S+)$/))) {
-    const [, cmd, detach, ref] = m;
-    if (repo.branches[ref] && !detach) {
-      repo.head = { type: "branch", name: ref };
-      return { out: `Basculement sur la branche '${ref}'`, reflog: true };
+    let [, cmd, detach, ref] = m;
+    if (ref === "-") {
+      if (!repo.prev || !repo.branches[repo.prev]) return { err: "fatal: pas de branche précédente." };
+      ref = repo.prev;
+    }
+    if (ref.startsWith("-")) return { err: `Option non gérée : ${ref}` };
+    if (repo.branches[ref] && !detach) { setBranchHead(ref); return { out: `Basculement sur la branche '${ref}'` + trackingInfo(), moved: true }; }
+    // DWIM : origin/x existe mais pas x → on crée x qui suit origin/x
+    if (!detach && !repo.branches[ref] && repo.remoteRefs[ref]) {
+      repo.branches[ref] = repo.remoteRefs[ref]; repo.upstream[ref] = ref; setBranchHead(ref);
+      return { out: `Branche '${ref}' créée à partir de 'origin/${ref}' et basculée.`, moved: true };
     }
     const target = need(ref);
-    if (cmd === "switch" && !detach)
-      return { err: `fatal: une branche est attendue, '${ref}' est un commit.\nAjoute --detach : git switch --detach ${ref}` };
+    if (cmd === "switch" && !detach) return { err: `fatal: une branche est attendue, '${ref}' n'en est pas une.\nAjoute --detach : git switch --detach ${ref}` };
+    if (repo.head.type === "branch") repo.prev = repo.head.name;
     repo.head = { type: "detached", commit: target };
-    return { out: `HEAD est maintenant détachée sur ${target}.\nUn commit fait ici n'appartiendra à aucune branche.`, reflog: true };
+    return { out: `HEAD est maintenant détachée sur ${target}.\nUn commit fait ici n'appartiendra à aucune branche.`, moved: true };
   }
 
   /* ----- merge ----- */
-  if ((m = raw.match(/^git merge (\S+)$/))) {
-    const target = need(m[1]);
-    const cur = headCommit();
-    if (isAncestor(target, cur)) return { out: "Déjà à jour." };
-    if (isAncestor(cur, target)) {
-      moveHead(target);
-      return { out: `Mise à jour ${cur}..${target}\nAvance rapide (fast-forward) : aucun nouveau commit.` };
-    }
-    const id = makeCommit([cur, target], `Merge ${m[1]} into ${where()}`);
-    moveHead(id);
-    return { out: `Commit de merge ${id} créé (2 parents : ${cur} et ${target}).` };
-  }
+  if ((m = raw.match(/^git merge (--no-ff )?(\S+)$/))) return { out: doMerge(need(m[2]), m[2], !!m[1]) };
 
-  /* ----- rebase interactif ----- */
+  /* ----- rebase ----- */
   if ((m = raw.match(/^git rebase -i (\S+)$/))) {
     const base = need(m[1]);
+    if (!isAncestor(base, headCommit())) return { err: "Dans cette animation, la cible de rebase -i doit être un ancêtre de HEAD (ex. HEAD~3)." };
     const list = commitsToReplay(base, headCommit());
-    if (!isAncestor(base, headCommit())) return { err: `Dans cette animation, la cible de rebase -i doit être un ancêtre de HEAD (ex. HEAD~3).` };
     if (!list.length) return { out: "Rien à faire." };
     openInteractive(base, list, m[1]);
     return { out: "Fenêtre du rebase interactif ouverte…" };
   }
-
-  /* ----- rebase ----- */
   if ((m = raw.match(/^git rebase (\S+)(?: (\S+))?$/))) {
     const [, upRef, branch] = m;
     if (branch) {
       if (!repo.branches[branch]) return { err: `fatal: branche inconnue : '${branch}'` };
-      repo.head = { type: "branch", name: branch };
+      setBranchHead(branch);
     }
-    const upstream = need(upRef);
-    const cur = headCommit();
-    if (isAncestor(upstream, cur)) return { out: `La branche courante ${where()} est à jour.`, reflog: !!branch };
-    if (isAncestor(cur, upstream)) {
-      moveHead(upstream);
-      return { out: `Avance rapide de ${where()} vers ${upstream}.` };
-    }
-    let base = upstream;
-    const list = commitsToReplay(upstream, cur);
-    const copies = list.map(id => (base = makeCommit([base], repo.commits[id].msg, id)));
-    moveHead(base);
-    return { out: `Rebase réussi : ${list.join(", ")} rejoués par-dessus ${upstream} → ${copies.join(", ")}.\nLes originaux deviennent gris : plus aucune branche ne pointe dessus.` };
+    return { out: doRebase(need(upRef)), moved: !!branch };
   }
 
   /* ----- cherry-pick ----- */
+  if ((m = raw.match(/^git cherry-pick (\S+)\.\.(\S+)$/))) {
+    const list = commitsToReplay(need(m[1]), need(m[2]));
+    if (!list.length) return { err: "Aucun commit dans cet intervalle." };
+    return execute("git cherry-pick " + list.join(" "));
+  }
   if ((m = raw.match(/^git cherry-pick (.+)$/))) {
-    const refs = m[1].split(" ");
     const created = [];
-    for (const ref of refs) {
+    for (const ref of m[1].split(" ")) {
       const id = need(ref);
       if (isAncestor(id, headCommit())) throw new Error(`error: ${id} est déjà dans l'historique de ${where()}.`);
-      if (repo.commits[id].parents.length > 1) throw new Error(`error: ${id} est un commit de merge, non géré par cherry-pick ici.`);
+      if (repo.commits[id].parents.length > 1) throw new Error(`error: ${id} est un commit de merge (non géré ici).`);
       const copy = makeCommit([headCommit()], repo.commits[id].msg, id);
-      moveHead(copy);
-      created.push(copy);
+      moveHead(copy); created.push(copy);
     }
     return { out: `Copié(s) : ${created.join(", ")}` };
   }
 
-  /* ----- reset ----- */
-  if ((m = raw.match(/^git reset(?: --(soft|mixed|hard))? (\S+)$/))) {
+  /* ----- reset / revert ----- */
+  if ((m = raw.match(/^git reset(?: --(soft|mixed|hard))?(?: (\S+))?$/))) {
     const mode = m[1] || "mixed";
-    const target = need(m[2]);
+    const target = m[2] ? need(m[2]) : headCommit();
     moveHead(target);
     const explain = {
       soft:  "--soft : les changements des commits annulés restent INDEXÉS (prêts à recommiter).",
       mixed: "--mixed : les changements restent dans tes fichiers, mais NON indexés.",
       hard:  "--hard : les changements sont SUPPRIMÉS de tes fichiers. Attention !",
     }[mode];
-    return { out: `${where()} pointe maintenant sur ${target}.\n${explain}\nSur le graphe, les 3 modes donnent le même résultat : seule la branche recule.` };
+    return { out: `${where()} pointe maintenant sur ${target}.\n${explain}\nSur le graphe, les 3 modes donnent le même résultat : seule la branche bouge.`, moved: true };
+  }
+  if ((m = raw.match(/^git revert (.+)$/))) {
+    const made = [];
+    for (const ref of m[1].split(" ")) {
+      const t = need(ref);
+      if (!repo.commits[t].parents.length) throw new Error("Impossible d'annuler le commit initial.");
+      const id = makeCommit([headCommit()], `Revert "${repo.commits[t].msg}"`);
+      moveHead(id); made.push(`${id} annule ${t}`);
+    }
+    return { out: made.join("\n") + "\nL'historique n'est pas réécrit : sans danger sur une branche partagée." };
   }
 
-  /* ----- revert ----- */
-  if ((m = raw.match(/^git revert (\S+)$/))) {
-    const target = need(m[1]);
-    if (!repo.commits[target].parents.length) return { err: "Impossible d'annuler le commit initial." };
-    const id = makeCommit([headCommit()], `Revert "${repo.commits[target].msg}"`);
-    moveHead(id);
-    return { out: `Nouveau commit ${id} qui annule les changements de ${target}.\nL'historique n'est pas réécrit : c'est sans danger sur une branche partagée.` };
+  /* ----- tags ----- */
+  if (raw === "git tag") return { out: Object.keys(repo.tags).sort().join("\n") || "(aucun tag)" };
+  if ((m = raw.match(/^git tag -d (\S+)$/))) {
+    if (!repo.tags[m[1]]) return { err: `error: tag '${m[1]}' introuvable.` };
+    delete repo.tags[m[1]];
+    return { out: `Tag '${m[1]}' supprimé.` };
+  }
+  if ((m = raw.match(/^git tag (\S+)(?: (\S+))?$/))) {
+    if (repo.tags[m[1]]) return { err: `fatal: le tag '${m[1]}' existe déjà` };
+    const t = m[2] ? need(m[2]) : headCommit();
+    repo.tags[m[1]] = t;
+    return { out: `Tag '${m[1]}' posé sur ${t}. Contrairement à une branche, il ne bougera jamais.` };
+  }
+  if ((m = raw.match(/^git describe(?: (\S+))?$/))) {
+    const start = m[1] ? need(m[1]) : headCommit();
+    const byCommit = {};
+    for (const [n, id] of Object.entries(repo.tags)) byCommit[id] = n;
+    const queue = [[start, 0]], seen = new Set();
+    while (queue.length) {
+      const [id, d] = queue.shift();
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (byCommit[id]) return { out: d === 0 ? byCommit[id] : `${byCommit[id]}-${d}-g${start}` };
+      for (const p of repo.commits[id].parents) queue.push([p, d + 1]);
+    }
+    return { err: "fatal: aucun tag trouvé dans l'historique. Crée-en un avec « git tag v1 »." };
   }
 
-  if (raw.startsWith("git push") || raw.startsWith("git pull") || raw.startsWith("git fetch") || raw.startsWith("git clone"))
-    return { err: "Les commandes distantes arrivent dans la partie 2 de l'animation." };
+  /* ----- distant ----- */
+  if (raw === "git clone" || raw.startsWith("git clone ")) {
+    if (remote) return { err: "fatal: origin existe déjà. Tape « reset » pour recommencer." };
+    remote = emptyRepo();
+    const ids = Object.keys(repo.commits).sort((a, b) => repo.commits[a].depth - repo.commits[b].depth);
+    for (const id of ids) insert(remote, id, repo.commits[id].parents, repo.commits[id].msg);
+    remote.branches = { ...repo.branches };
+    repo.remoteRefs = { ...repo.branches };
+    repo.upstream = {};
+    for (const b of Object.keys(repo.branches)) repo.upstream[b] = b;
+    return { out: "Dépôt distant « origin » créé (à droite = GitHub).\nLes étiquettes orange origin/… montrent où sont les branches d'origin, d'après ton dernier contact avec lui.\nElles ne bougent qu'avec fetch, pull ou push." };
+  }
+  if (raw === "git remote" || raw === "git remote -v") {
+    if (!remote) return { out: "(aucun dépôt distant : tape « git clone »)" };
+    return { out: raw.endsWith("-v") ? "origin  https://github.com/toi/outils-git.git (fetch)\norigin  https://github.com/toi/outils-git.git (push)" : "origin" };
+  }
+  if ((m = raw.match(/^git fetch(?: origin)?(?: (?!-)(\S+))?( --prune| -p)?$/))) return { out: doFetch(m[1], !!m[2]) };
+  if ((m = raw.match(/^git pull( --rebase)?(?: origin (\S+))?$/))) {
+    needRemote();
+    let b = m[2];
+    if (!b) {
+      if (repo.head.type !== "branch") return { err: "fatal: tu n'es sur aucune branche (HEAD détachée)." };
+      b = repo.upstream[repo.head.name];
+      if (!b) return { err: `fatal: la branche '${repo.head.name}' ne suit aucune branche distante.\nhint: git push -u origin ${repo.head.name}  ou  git pull origin <branche>` };
+    }
+    const f = doFetch(b);
+    const target = repo.remoteRefs[b];
+    const r2 = m[1] ? doRebase(target) : doMerge(target, "origin/" + b);
+    return { out: f + "\n" + r2 + (m[1] ? "\n(pull --rebase = fetch + rebase)" : "\n(pull = fetch + merge)") };
+  }
+  if ((m = raw.match(/^git push origin --delete (\S+)$/))) {
+    needRemote();
+    if (!remote.branches[m[1]]) return { err: `error: la branche '${m[1]}' n'existe pas sur origin.` };
+    delete remote.branches[m[1]]; delete repo.remoteRefs[m[1]];
+    return { out: `Branche '${m[1]}' supprimée sur origin.` };
+  }
+  if ((m = raw.match(/^git push((?: (?:-u|--set-upstream|--force|-f))*)(?: origin)?(?: (\S+))?((?: (?:-u|--force|-f))*)$/))) {
+    const opts = (m[1] || "") + (m[3] || "");
+    const force = /--force|-f\b/.test(opts), setUp = /-u|--set-upstream/.test(opts);
+    let src, dst;
+    if (m[2]) {
+      [src, dst] = m[2].includes(":") ? m[2].split(":") : [m[2], m[2]];
+    } else {
+      if (repo.head.type !== "branch") return { err: "fatal: tu n'es sur aucune branche (HEAD détachée)." };
+      src = repo.head.name;
+      dst = repo.upstream[src];
+      if (!dst) return { err: `fatal: la branche courante '${src}' n'a pas de branche distante associée.\nPour la pousser et la suivre : git push -u origin ${src}` };
+    }
+    return { out: doPush(src, dst, force, setUp) };
+  }
 
+  /* ----- aides ----- */
+  if (/detach/.test(raw)) {
+    const ref = (raw.match(/(\S+)$/) || [])[1];
+    const ex = ref && resolve(ref) ? ref : "C1";
+    return { err: `« ${raw} » n'existe pas : --detach est une option de switch.\nÉcris : git switch --detach ${ex}\n(ou l'ancienne syntaxe : git checkout ${ex})` };
+  }
+  const sub = raw.split(" ")[1];
+  if (FILE_CMDS[sub]) {
+    return { err: `« git ${sub} » ${FILE_CMDS[sub]}.\nCette commande agit sur les fichiers, pas sur le graphe de commits : pratique-la dans ton terminal (dossier git-labo).` };
+  }
   return { err: `Commande non reconnue : « ${raw} ». Tape « help ».` };
 }
 
@@ -621,7 +894,7 @@ const rowsEl = document.getElementById("rows");
 let pending = null;
 
 function openInteractive(base, list, label) {
-  pending = { base, label, items: list.map(id => ({ id, action: "pick" })) };
+  pending = { base, label, original: list, items: list.map(id => ({ id, action: "pick" })) };
   document.getElementById("modal-title").textContent = `Rebase interactif sur ${label} (${base})`;
   drawRows();
   modal.classList.add("open");
@@ -653,45 +926,31 @@ function drawRows() {
   });
 }
 
-function closeInteractive() {
-  modal.classList.remove("open");
-  pending = null;
-  input.focus();
-}
+function closeInteractive() { modal.classList.remove("open"); pending = null; input.focus(); }
 
-document.getElementById("cancel").onclick = () => {
-  print("Rebase interactif annulé.", "info");
-  closeInteractive();
-};
+document.getElementById("cancel").onclick = () => { print("Rebase interactif annulé.", "info"); closeInteractive(); };
 
 document.getElementById("confirm").onclick = () => {
-  const snapshot = JSON.parse(JSON.stringify(repo));
-  let base = pending.base;
-  let last = null; // dernier commit créé, pour squash
+  const unchanged = pending.items.every((it, i) => it.action === "pick" && it.id === pending.original[i]);
+  if (unchanged) { print("Aucun changement : rien à faire.", "info"); return closeInteractive(); }
+  history.push(JSON.parse(JSON.stringify({ repo, remote })));
+  let base = pending.base, last = null;
   const kept = [];
   for (const it of pending.items) {
     const orig = repo.commits[it.id];
     if (it.action === "drop") continue;
     if (it.action === "squash" && last) {
-      repo.commits[last].msg += " + " + orig.msg; // fusionné dans le précédent
+      repo.commits[last].msg += " + " + orig.msg;
       kept[kept.length - 1] += "+" + it.id;
       continue;
     }
-    last = makeCommit([base], orig.msg, it.id);
-    base = last;
+    last = base = makeCommit([base], orig.msg, it.id);
     kept.push(last);
   }
-  const unchanged = pending.items.every((it, i) => it.action === "pick" && it.id === commitsToReplay(pending.base, headCommit())[i]);
-  if (unchanged) {
-    repo = snapshot;
-    print("Aucun changement : rien à faire.", "info");
-  } else {
-    history.push(snapshot);
-    moveHead(base);
-    repo.reflog.unshift(`${headCommit()} rebase -i ${pending.label}`);
-    render();
-    print(kept.length ? `Rebase interactif terminé : ${kept.join(" → ")}` : `Rebase interactif terminé : tous les commits ont été supprimés.`, "info");
-  }
+  moveHead(base);
+  repo.reflog.unshift(`${headCommit()} rebase -i ${pending.label}`);
+  render();
+  print(kept.length ? `Rebase interactif terminé : ${kept.join(" → ")}` : "Rebase interactif terminé : tous les commits ont été supprimés.", "info");
   closeInteractive();
 };
 
@@ -699,23 +958,19 @@ document.getElementById("confirm").onclick = () => {
 
 input.addEventListener("keydown", e => {
   if (e.key === "Enter") {
-    typed.push(input.value);
-    tIndex = typed.length;
-    run(input.value);
-    input.value = "";
+    typed.push(input.value); tIndex = typed.length;
+    run(input.value); input.value = "";
   } else if (e.key === "ArrowUp" && tIndex > 0) {
-    input.value = typed[--tIndex];
-    e.preventDefault();
+    input.value = typed[--tIndex]; e.preventDefault();
   } else if (e.key === "ArrowDown") {
-    tIndex = Math.min(typed.length, tIndex + 1);
-    input.value = typed[tIndex] || "";
+    tIndex = Math.min(typed.length, tIndex + 1); input.value = typed[tIndex] || "";
   }
 });
-document.getElementById("graph-wrap").addEventListener("click", () => input.focus());
+document.getElementById("graphs").addEventListener("click", () => input.focus());
 
 /* ================= Démarrage ================= */
 
-repo = freshRepo();
+freshState();
 render();
 print("Bienvenue ! Tape « help » pour voir toutes les commandes.\nAstuce : « undo » annule la dernière commande.", "info");
 </script>

@@ -1,1 +1,2 @@
+version d'Aladin
 Version du coéquipier

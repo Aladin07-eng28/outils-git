@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>outils-git · Visualiseur</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --commit: #2dd4bf;
+    --commit-stroke: #0f766e;
+    --branch: #4ade80;
+    --head: #a78bfa;
+    --error: #f87171;
+    --prompt: #facc15;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; display: flex; flex-direction: column;
+    background: var(--bg); color: var(--text);
+    font-family: ui-monospace, "DejaVu Sans Mono", Menlo, monospace;
+  }
+  header {
+    padding: 12px 20px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap;
+  }
+  header h1 { margin: 0; font-size: 18px; }
+  header .lesson { color: var(--muted); font-size: 14px; }
+  main { flex: 1; display: flex; min-height: 0; }
+
+  /* Terminal */
+  #terminal {
+    width: 380px; display: flex; flex-direction: column;
+    background: var(--panel); border-right: 1px solid var(--border);
+  }
+  #output { flex: 1; overflow-y: auto; padding: 12px; font-size: 14px; line-height: 1.5; }
+  #output .cmd::before { content: "$ "; color: var(--prompt); }
+  #output .err { color: var(--error); }
+  #output .info { color: var(--muted); white-space: pre-wrap; }
+  #output .log { white-space: pre; }
+  #output .log .hash { color: var(--prompt); }
+  #output .log .ref { color: var(--branch); }
+  #prompt { display: flex; border-top: 1px solid var(--border); padding: 10px 12px; }
+  #prompt span { color: var(--prompt); margin-right: 8px; }
+  #cmd {
+    flex: 1; background: transparent; border: none; outline: none;
+    color: var(--text); font: inherit; font-size: 14px;
+  }
+
+  /* Graphe */
+  #graph-wrap { flex: 1; overflow: auto; display: flex; justify-content: center; }
+  svg { display: block; }
+  .edge { stroke: var(--muted); stroke-width: 2.5; fill: none; }
+  .edge.new { stroke-dasharray: 200; stroke-dashoffset: 200; animation: draw .5s ease forwards; }
+  .node circle { fill: var(--commit); stroke: var(--commit-stroke); stroke-width: 3; }
+  .node text { fill: #0f172a; font-size: 13px; font-weight: bold; text-anchor: middle; dominant-baseline: central; }
+  .node.new { transform-box: fill-box; transform-origin: center; animation: pop .45s cubic-bezier(.3,1.6,.6,1) both; }
+  .label { transition: transform .5s ease; }
+  .label rect { rx: 6; stroke: #fff; stroke-width: 2; }
+  .label.branch rect { fill: var(--branch); }
+  .label.head rect { fill: var(--head); }
+  .label text { fill: #0f172a; font-size: 13px; dominant-baseline: central; }
+  @keyframes pop { from { transform: scale(0); } to { transform: scale(1); } }
+  @keyframes draw { to { stroke-dashoffset: 0; } }
+
+  @media (max-width: 760px) {
+    main { flex-direction: column-reverse; }
+    #terminal { width: 100%; height: 45%; border-right: none; border-top: 1px solid var(--border); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>outils-git</h1>
+  <span class="lesson" id="lesson"></span>
+</header>
+<main>
+  <section id="terminal">
+    <div id="output"></div>
+    <div id="prompt"><span>$</span><input id="cmd" autocomplete="off" spellcheck="false" autofocus placeholder="git commit"></div>
+  </section>
+  <section id="graph-wrap"><svg id="graph"></svg></section>
+</main>
+
+<script>
+/* ============================================================
+   Étape 01 · Commits et git log
+   Commandes : git commit [-m "msg"], git log [--oneline],
+               git status, help, clear, reset
+   ============================================================ */
+
+const LESSON = "Étape 01 · Commits et git log : tape « git commit » plusieurs fois, puis « git log ».";
+const GAP_Y = 90, GAP_X = 110, MARGIN = 60, R = 22;
+
+let repo;
+function freshRepo() {
+  return {
+    commits: { C0: { id: "C0", parents: [], msg: "Initial commit", depth: 0, lane: 0 } },
+    children: { C0: [] },
+    branches: { main: "C0" },
+    head: { type: "branch", name: "main" }, // ou { type: "detached", commit: "C3" }
+    next: 1,
+    lanes: 1,
+  };
+}
+
+/* ---------- Modèle ---------- */
+function headCommit() {
+  return repo.head.type === "branch" ? repo.branches[repo.head.name] : repo.head.commit;
+}
+
+function commit(msg) {
+  const parentId = headCommit();
+  const parent = repo.commits[parentId];
+  const id = "C" + repo.next++;
+  // Même colonne que le parent s'il n'a pas encore d'enfant, sinon nouvelle colonne
+  const lane = repo.children[parentId].length === 0 ? parent.lane : repo.lanes++;
+  repo.commits[id] = { id, parents: [parentId], msg, depth: parent.depth + 1, lane };
+  repo.children[id] = [];
+  repo.children[parentId].push(id);
+  if (repo.head.type === "branch") repo.branches[repo.head.name] = id;
+  else repo.head.commit = id;
+  return id;
+}
+
+function refsOf(id) {
+  const refs = [];
+  if (repo.head.type === "detached" && repo.head.commit === id) refs.push("HEAD");
+  for (const [name, target] of Object.entries(repo.branches)) {
+    if (target !== id) continue;
+    const isHead = repo.head.type === "branch" && repo.head.name === name;
+    refs.push(isHead ? "HEAD -> " + name : name);
+  }
+  return refs;
+}
+
+/* ---------- Rendu ---------- */
+const svg = document.getElementById("graph");
+const NS = "http://www.w3.org/2000/svg";
+const labelPos = {}; // dernière position de chaque étiquette, pour l'animer
+
+function el(tag, attrs = {}, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+function pos(c) {
+  return { x: MARGIN + 40 + c.lane * GAP_X, y: MARGIN + c.depth * GAP_Y };
+}
+
+function render(newId) {
+  svg.innerHTML = "";
+  const all = Object.values(repo.commits);
+  const maxDepth = Math.max(...all.map(c => c.depth));
+  const width = MARGIN * 2 + 40 + (repo.lanes - 1) * GAP_X + 160;
+  const height = MARGIN * 2 + maxDepth * GAP_Y;
+  svg.setAttribute("width", width);
+  svg.setAttribute("height", height);
+
+  const defs = el("defs", {}, svg);
+  const marker = el("marker", { id: "arrow", viewBox: "0 0 10 10", refX: 9, refY: 5,
+    markerWidth: 6, markerHeight: 6, orient: "auto-start-reverse" }, defs);
+  el("path", { d: "M0,0 L10,5 L0,10 z", fill: "#94a3b8" }, marker);
+
+  // Arêtes : de l'enfant vers le parent
+  for (const c of all) {
+    for (const pid of c.parents) {
+      const a = pos(c), b = pos(repo.commits[pid]);
+      const y1 = a.y - R, y2 = b.y + R + 4;
+      const d = a.x === b.x
+        ? `M${a.x},${y1} L${b.x},${y2}`
+        : `M${a.x},${y1} C${a.x},${y1 - GAP_Y / 2} ${b.x},${y2 + GAP_Y / 2} ${b.x},${y2}`;
+      el("path", { d, class: "edge" + (c.id === newId ? " new" : ""), "marker-end": "url(#arrow)" }, svg);
+    }
+  }
+
+  // Commits
+  for (const c of all) {
+    const p = pos(c);
+    const g = el("g", { class: "node" + (c.id === newId ? " new" : "") }, svg);
+    el("circle", { cx: p.x, cy: p.y, r: R }, g);
+    const t = el("text", { x: p.x, y: p.y }, g);
+    t.textContent = c.id;
+    const title = el("title", {}, g);
+    title.textContent = c.msg;
+  }
+
+  // Étiquettes : branches + HEAD détachée
+  const labels = Object.entries(repo.branches).map(([name, id]) => ({
+    key: "b:" + name, id, cls: "branch",
+    text: name + (repo.head.type === "branch" && repo.head.name === name ? "*" : ""),
+  }));
+  if (repo.head.type === "detached") labels.push({ key: "HEAD", id: repo.head.commit, cls: "head", text: "HEAD" });
+
+  const stack = {};
+  for (const l of labels) {
+    const p = pos(repo.commits[l.id]);
+    const n = stack[l.id] = (stack[l.id] || 0) + 1;
+    const target = { x: p.x + R + 14, y: p.y - 14 + (n - 1) * 30 };
+    const from = labelPos[l.key] || target;
+    const g = el("g", { class: "label " + l.cls }, svg);
+    g.style.transform = `translate(${from.x}px, ${from.y}px)`;
+    const w = l.text.length * 8.2 + 16;
+    el("rect", { x: 0, y: 0, width: w, height: 26 }, g);
+    const t = el("text", { x: 8, y: 13 }, g);
+    t.textContent = l.text;
+    labelPos[l.key] = target;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      g.style.transform = `translate(${target.x}px, ${target.y}px)`;
+    }));
+  }
+}
+
+/* ---------- Terminal ---------- */
+const out = document.getElementById("output");
+const input = document.getElementById("cmd");
+const history = [];
+let hIndex = 0;
+
+function print(text, cls) {
+  const div = document.createElement("div");
+  if (cls) div.className = cls;
+  div.textContent = text;
+  out.appendChild(div);
+  out.scrollTop = out.scrollHeight;
+  return div;
+}
+
+function printLog(oneline) {
+  const div = document.createElement("div");
+  div.className = "log";
+  let id = headCommit();
+  while (id) {
+    const c = repo.commits[id];
+    const refs = refsOf(id);
+    const hash = `<span class="hash">${c.id}</span>`;
+    const ref = refs.length ? ` <span class="ref">(${refs.join(", ")})</span>` : "";
+    div.innerHTML += oneline
+      ? `${hash}${ref} ${escapeHtml(c.msg)}\n`
+      : `commit ${hash}${ref}\n    ${escapeHtml(c.msg)}\n\n`;
+    id = c.parents[0];
+  }
+  out.appendChild(div);
+  out.scrollTop = out.scrollHeight;
+}
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]);
+}
+
+const HELP = `Commandes disponibles :
+  git commit             crée un commit
+  git commit -m "msg"    crée un commit avec un message
+  git log                historique depuis HEAD
+  git log --oneline      historique compact
+  git status             branche courante
+  clear                  vide le terminal
+  reset                  recommence depuis C0`;
+
+function run(line) {
+  const raw = line.trim();
+  if (!raw) return;
+  print(raw, "cmd");
+
+  if (raw === "help") return print(HELP, "info");
+  if (raw === "clear") { out.innerHTML = ""; return; }
+  if (raw === "reset") { repo = freshRepo(); render(); return print("Dépôt remis à zéro.", "info"); }
+
+  let m;
+  if ((m = raw.match(/^git commit(?:\s+-m\s*(["'])(.*)\1)?$/))) {
+    const msg = m && m[2] ? m[2] : "Commit " + repo.next;
+    const id = commit(msg);
+    render(id);
+    return print(`[${repo.head.type === "branch" ? repo.head.name : "HEAD détachée"} ${id}] ${msg}`, "info");
+  }
+  if (raw === "git log") return printLog(false);
+  if (raw === "git log --oneline") return printLog(true);
+  if (raw === "git status") {
+    const where = repo.head.type === "branch" ? "Sur la branche " + repo.head.name : "HEAD détachée sur " + repo.head.commit;
+    return print(where + "\nrien à valider, la copie de travail est propre", "info");
+  }
+  print(`Commande non reconnue : « ${raw} ». Tape « help ».`, "err");
+}
+
+input.addEventListener("keydown", e => {
+  if (e.key === "Enter") {
+    history.push(input.value);
+    hIndex = history.length;
+    run(input.value);
+    input.value = "";
+  } else if (e.key === "ArrowUp" && hIndex > 0) {
+    input.value = history[--hIndex];
+    e.preventDefault();
+  } else if (e.key === "ArrowDown") {
+    hIndex = Math.min(history.length, hIndex + 1);
+    input.value = history[hIndex] || "";
+  }
+});
+document.getElementById("graph-wrap").addEventListener("click", () => input.focus());
+
+/* ---------- Démarrage ---------- */
+document.getElementById("lesson").textContent = LESSON;
+repo = freshRepo();
+render();
+print("Bienvenue ! Tape « help » pour voir les commandes.", "info");
+</script>
+</body>
+</html>

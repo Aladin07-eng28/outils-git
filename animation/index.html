@@ -34,12 +34,12 @@
 
   /* Terminal */
   #terminal {
-    width: 380px; display: flex; flex-direction: column;
+    width: 400px; display: flex; flex-direction: column;
     background: var(--panel); border-right: 1px solid var(--border);
   }
   #output { flex: 1; overflow-y: auto; padding: 12px; font-size: 14px; line-height: 1.5; }
   #output .cmd::before { content: "$ "; color: var(--prompt); }
-  #output .err { color: var(--error); }
+  #output .err { color: var(--error); white-space: pre-wrap; }
   #output .info { color: var(--muted); white-space: pre-wrap; }
   #output .log { white-space: pre; }
   #output .log .hash { color: var(--prompt); }
@@ -55,10 +55,11 @@
   #graph-wrap { flex: 1; overflow: auto; display: flex; justify-content: center; }
   svg { display: block; }
   .edge { stroke: var(--muted); stroke-width: 2.5; fill: none; }
-  .edge.new { stroke-dasharray: 200; stroke-dashoffset: 200; animation: draw .5s ease forwards; }
+  .edge.new { stroke-dasharray: 300; stroke-dashoffset: 300; animation: draw .5s ease forwards; }
   .node circle { fill: var(--commit); stroke: var(--commit-stroke); stroke-width: 3; }
-  .node text { fill: #0f172a; font-size: 13px; font-weight: bold; text-anchor: middle; dominant-baseline: central; }
+  .node text { fill: #0f172a; font-size: 12px; font-weight: bold; text-anchor: middle; dominant-baseline: central; }
   .node.new { transform-box: fill-box; transform-origin: center; animation: pop .45s cubic-bezier(.3,1.6,.6,1) both; }
+  .orphan { opacity: .25; transition: opacity .5s; }
   .label { transition: transform .5s ease; }
   .label rect { rx: 6; stroke: #fff; stroke-width: 2; }
   .label.branch rect { fill: var(--branch); }
@@ -66,6 +67,32 @@
   .label text { fill: #0f172a; font-size: 13px; dominant-baseline: central; }
   @keyframes pop { from { transform: scale(0); } to { transform: scale(1); } }
   @keyframes draw { to { stroke-dashoffset: 0; } }
+
+  /* Fenêtre du rebase interactif */
+  #modal {
+    position: fixed; inset: 0; background: rgba(0,0,0,.6);
+    display: none; align-items: center; justify-content: center; z-index: 10;
+  }
+  #modal.open { display: flex; }
+  #modal .box {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 18px; width: min(520px, 92vw);
+  }
+  #modal h2 { margin: 0 0 6px; font-size: 16px; }
+  #modal p { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+  .row {
+    display: flex; align-items: center; gap: 8px; padding: 6px 8px;
+    border: 1px solid var(--border); border-radius: 6px; margin-bottom: 6px;
+  }
+  .row .id { color: var(--prompt); width: 52px; }
+  .row .msg { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row.drop .id, .row.drop .msg { text-decoration: line-through; opacity: .5; }
+  .row select, .row button, .actions button {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 5px; font: inherit; font-size: 13px; padding: 3px 8px; cursor: pointer;
+  }
+  .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+  .actions .ok { background: var(--branch); color: #0f172a; border-color: var(--branch); }
 
   @media (max-width: 760px) {
     main { flex-direction: column-reverse; }
@@ -76,7 +103,7 @@
 <body>
 <header>
   <h1>outils-git</h1>
-  <span class="lesson" id="lesson"></span>
+  <span class="lesson">Partie 1 · Git en local — tape « help » pour voir toutes les commandes.</span>
 </header>
 <main>
   <section id="terminal">
@@ -86,17 +113,31 @@
   <section id="graph-wrap"><svg id="graph"></svg></section>
 </main>
 
+<div id="modal">
+  <div class="box">
+    <h2 id="modal-title">Rebase interactif</h2>
+    <p>Réordonne avec ▲ ▼, choisis pick / squash / drop, puis confirme. Le commit du haut est rejoué en premier.</p>
+    <div id="rows"></div>
+    <div class="actions">
+      <button id="cancel">Annuler</button>
+      <button id="confirm" class="ok">Confirmer</button>
+    </div>
+  </div>
+</div>
+
 <script>
 /* ============================================================
-   Étape 01 · Commits et git log
-   Commandes : git commit [-m "msg"], git log [--oneline],
-               git status, help, clear, reset
+   outils-git · visualiseur Git (partie locale)
+   Commandes : commit, commit --amend, log, status, branch,
+   switch, checkout, merge, rebase, rebase -i, cherry-pick,
+   reset, revert, reflog + help, clear, reset, undo
    ============================================================ */
 
-const LESSON = "Étape 01 · Commits et git log : tape « git commit » plusieurs fois, puis « git log ».";
-const GAP_Y = 90, GAP_X = 110, MARGIN = 60, R = 22;
+const GAP_Y = 90, GAP_X = 150, MARGIN = 60, R = 24;
 
 let repo;
+let history = [];   // états précédents, pour « undo »
+
 function freshRepo() {
   return {
     commits: { C0: { id: "C0", parents: [], msg: "Initial commit", depth: 0, lane: 0 } },
@@ -105,25 +146,76 @@ function freshRepo() {
     head: { type: "branch", name: "main" }, // ou { type: "detached", commit: "C3" }
     next: 1,
     lanes: 1,
+    reflog: ["C0 commit (initial): Initial commit"],
   };
 }
 
-/* ---------- Modèle ---------- */
+/* ================= Modèle ================= */
+
 function headCommit() {
   return repo.head.type === "branch" ? repo.branches[repo.head.name] : repo.head.commit;
 }
 
-function commit(msg) {
-  const parentId = headCommit();
-  const parent = repo.commits[parentId];
-  const id = "C" + repo.next++;
-  // Même colonne que le parent s'il n'a pas encore d'enfant, sinon nouvelle colonne
-  const lane = repo.children[parentId].length === 0 ? parent.lane : repo.lanes++;
-  repo.commits[id] = { id, parents: [parentId], msg, depth: parent.depth + 1, lane };
-  repo.children[id] = [];
-  repo.children[parentId].push(id);
+function where() {
+  return repo.head.type === "branch" ? repo.head.name : "HEAD détachée (" + repo.head.commit + ")";
+}
+
+// Déplace HEAD (et la branche courante si on est sur une branche)
+function moveHead(id) {
   if (repo.head.type === "branch") repo.branches[repo.head.name] = id;
   else repo.head.commit = id;
+}
+
+// Crée un commit. copyOf permet de nommer les copies C2', C2''…
+function makeCommit(parents, msg, copyOf) {
+  let id;
+  if (copyOf) {
+    id = copyOf + "'";
+    while (repo.commits[id]) id += "'";
+  } else {
+    id = "C" + repo.next++;
+  }
+  const p0 = repo.commits[parents[0]];
+  const depth = Math.max(...parents.map(p => repo.commits[p].depth)) + 1;
+  const lane = repo.children[p0.id].length === 0 ? p0.lane : repo.lanes++;
+  repo.commits[id] = { id, parents, msg, depth, lane };
+  repo.children[id] = [];
+  for (const p of parents) repo.children[p].push(id);
+  return id;
+}
+
+function ancestors(id) {
+  const seen = new Set(), stack = [id];
+  while (stack.length) {
+    const c = stack.pop();
+    if (seen.has(c)) continue;
+    seen.add(c);
+    stack.push(...repo.commits[c].parents);
+  }
+  return seen;
+}
+
+function isAncestor(a, b) { return ancestors(b).has(a); }
+
+// Résout une référence : main, C3, C2', HEAD, avec suffixes ~N et ^N
+function resolve(ref) {
+  const m = ref.match(/^([^~^]+)((?:[~^]\d*)*)$/);
+  if (!m) return null;
+  const base = m[1];
+  let id;
+  if (base === "HEAD") id = headCommit();
+  else if (repo.branches[base]) id = repo.branches[base];
+  else if (repo.commits[base.toUpperCase()]) id = base.toUpperCase();
+  else return null;
+  for (const [, op, num] of m[2].matchAll(/([~^])(\d*)/g)) {
+    const n = num === "" ? 1 : parseInt(num, 10);
+    if (op === "~") {
+      for (let i = 0; i < n; i++) { id = repo.commits[id].parents[0]; if (!id) return null; }
+    } else if (n > 0) {
+      id = repo.commits[id].parents[n - 1];
+      if (!id) return null;
+    }
+  }
   return id;
 }
 
@@ -138,10 +230,28 @@ function refsOf(id) {
   return refs;
 }
 
-/* ---------- Rendu ---------- */
+// Commits atteignables depuis une branche ou HEAD (les autres sont grisés)
+function reachable() {
+  const set = new Set();
+  for (const id of [...Object.values(repo.branches), headCommit()])
+    for (const a of ancestors(id)) set.add(a);
+  return set;
+}
+
+// Commits à rejouer : dans « tip » mais pas dans « upstream », du plus ancien au plus récent
+function commitsToReplay(upstream, tip) {
+  const base = ancestors(upstream);
+  return [...ancestors(tip)]
+    .filter(id => !base.has(id) && repo.commits[id].parents.length === 1) // les merges sont ignorés
+    .sort((a, b) => repo.commits[a].depth - repo.commits[b].depth);
+}
+
+/* ================= Rendu ================= */
+
 const svg = document.getElementById("graph");
 const NS = "http://www.w3.org/2000/svg";
-const labelPos = {}; // dernière position de chaque étiquette, pour l'animer
+const labelPos = {};
+let lastIds = new Set(Object.keys({}));
 
 function el(tag, attrs = {}, parent) {
   const e = document.createElementNS(NS, tag);
@@ -154,14 +264,14 @@ function pos(c) {
   return { x: MARGIN + 40 + c.lane * GAP_X, y: MARGIN + c.depth * GAP_Y };
 }
 
-function render(newId) {
+function render() {
   svg.innerHTML = "";
   const all = Object.values(repo.commits);
+  const live = reachable();
+  const isNew = id => !lastIds.has(id);
   const maxDepth = Math.max(...all.map(c => c.depth));
-  const width = MARGIN * 2 + 40 + (repo.lanes - 1) * GAP_X + 160;
-  const height = MARGIN * 2 + maxDepth * GAP_Y;
-  svg.setAttribute("width", width);
-  svg.setAttribute("height", height);
+  svg.setAttribute("width", MARGIN * 2 + 40 + (repo.lanes - 1) * GAP_X + 170);
+  svg.setAttribute("height", MARGIN * 2 + maxDepth * GAP_Y + 30);
 
   const defs = el("defs", {}, svg);
   const marker = el("marker", { id: "arrow", viewBox: "0 0 10 10", refX: 9, refY: 5,
@@ -176,19 +286,20 @@ function render(newId) {
       const d = a.x === b.x
         ? `M${a.x},${y1} L${b.x},${y2}`
         : `M${a.x},${y1} C${a.x},${y1 - GAP_Y / 2} ${b.x},${y2 + GAP_Y / 2} ${b.x},${y2}`;
-      el("path", { d, class: "edge" + (c.id === newId ? " new" : ""), "marker-end": "url(#arrow)" }, svg);
+      const cls = "edge" + (isNew(c.id) ? " new" : "") + (live.has(c.id) ? "" : " orphan");
+      el("path", { d, class: cls, "marker-end": "url(#arrow)" }, svg);
     }
   }
 
   // Commits
   for (const c of all) {
     const p = pos(c);
-    const g = el("g", { class: "node" + (c.id === newId ? " new" : "") }, svg);
+    const cls = "node" + (isNew(c.id) ? " new" : "") + (live.has(c.id) ? "" : " orphan");
+    const g = el("g", { class: cls }, svg);
     el("circle", { cx: p.x, cy: p.y, r: R }, g);
     const t = el("text", { x: p.x, y: p.y }, g);
     t.textContent = c.id;
-    const title = el("title", {}, g);
-    title.textContent = c.msg;
+    el("title", {}, g).textContent = c.msg;
   }
 
   // Étiquettes : branches + HEAD détachée
@@ -202,26 +313,29 @@ function render(newId) {
   for (const l of labels) {
     const p = pos(repo.commits[l.id]);
     const n = stack[l.id] = (stack[l.id] || 0) + 1;
-    const target = { x: p.x + R + 14, y: p.y - 14 + (n - 1) * 30 };
+    const target = { x: p.x + R + 12, y: p.y - 14 + (n - 1) * 30 };
     const from = labelPos[l.key] || target;
     const g = el("g", { class: "label " + l.cls }, svg);
     g.style.transform = `translate(${from.x}px, ${from.y}px)`;
-    const w = l.text.length * 8.2 + 16;
-    el("rect", { x: 0, y: 0, width: w, height: 26 }, g);
-    const t = el("text", { x: 8, y: 13 }, g);
-    t.textContent = l.text;
+    el("rect", { x: 0, y: 0, width: l.text.length * 8.2 + 16, height: 26 }, g);
+    el("text", { x: 8, y: 13 }, g).textContent = l.text;
     labelPos[l.key] = target;
     requestAnimationFrame(() => requestAnimationFrame(() => {
       g.style.transform = `translate(${target.x}px, ${target.y}px)`;
     }));
   }
+  for (const key of Object.keys(labelPos))
+    if (!labels.some(l => l.key === key)) delete labelPos[key];
+
+  lastIds = new Set(Object.keys(repo.commits));
 }
 
-/* ---------- Terminal ---------- */
+/* ================= Terminal ================= */
+
 const out = document.getElementById("output");
 const input = document.getElementById("cmd");
-const history = [];
-let hIndex = 0;
+const typed = [];
+let tIndex = 0;
 
 function print(text, cls) {
   const div = document.createElement("div");
@@ -229,7 +343,10 @@ function print(text, cls) {
   div.textContent = text;
   out.appendChild(div);
   out.scrollTop = out.scrollHeight;
-  return div;
+}
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]);
 }
 
 function printLog(oneline) {
@@ -241,74 +358,366 @@ function printLog(oneline) {
     const refs = refsOf(id);
     const hash = `<span class="hash">${c.id}</span>`;
     const ref = refs.length ? ` <span class="ref">(${refs.join(", ")})</span>` : "";
+    const merge = c.parents.length > 1 ? `Merge: ${c.parents.join(" ")}\n    ` : "";
     div.innerHTML += oneline
       ? `${hash}${ref} ${escapeHtml(c.msg)}\n`
-      : `commit ${hash}${ref}\n    ${escapeHtml(c.msg)}\n\n`;
+      : `commit ${hash}${ref}\n    ${merge}${escapeHtml(c.msg)}\n\n`;
     id = c.parents[0];
   }
   out.appendChild(div);
   out.scrollTop = out.scrollHeight;
 }
 
-function escapeHtml(s) {
-  return s.replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]);
-}
+const HELP = `— Commits et historique —
+  git commit [-m "msg"]        crée un commit
+  git commit --amend           remplace le dernier commit
+  git log [--oneline]          historique depuis HEAD
+  git status                   où suis-je ?
+  git reflog                   tous les déplacements de HEAD
 
-const HELP = `Commandes disponibles :
-  git commit             crée un commit
-  git commit -m "msg"    crée un commit avec un message
-  git log                historique depuis HEAD
-  git log --oneline      historique compact
-  git status             branche courante
-  clear                  vide le terminal
-  reset                  recommence depuis C0`;
+— Branches et HEAD —
+  git branch                   liste les branches
+  git branch nom [ref]         crée une branche
+  git branch -f nom ref        déplace une branche de force
+  git branch -d nom            supprime une branche
+  git switch nom               bascule sur une branche
+  git switch -c nom [ref]      crée + bascule
+  git switch --detach ref      détache HEAD
+  git checkout nom|ref         ancienne syntaxe (branche ou commit)
+  git checkout -b nom [ref]    ancienne syntaxe de switch -c
+
+— Combiner —
+  git merge ref                fusionne ref dans la branche courante
+  git rebase ref               rejoue tes commits par-dessus ref
+  git rebase ref branche       idem, depuis « branche »
+  git rebase -i ref            rebase interactif (fenêtre)
+  git cherry-pick ref [ref…]   copie des commits ici
+
+— Annuler —
+  git reset [--soft|--mixed|--hard] ref   recule la branche
+  git revert ref               nouveau commit qui annule ref
+
+— Références —
+  main, C2, C2', HEAD, HEAD~2, main^, C5^2
+
+— Outils —
+  undo    annule la dernière commande
+  reset   recommence depuis C0
+  clear   vide le terminal`;
+
+/* ================= Commandes ================= */
 
 function run(line) {
-  const raw = line.trim();
+  const raw = line.trim().replace(/\s+/g, " ");
   if (!raw) return;
   print(raw, "cmd");
 
   if (raw === "help") return print(HELP, "info");
   if (raw === "clear") { out.innerHTML = ""; return; }
-  if (raw === "reset") { repo = freshRepo(); render(); return print("Dépôt remis à zéro.", "info"); }
-
-  let m;
-  if ((m = raw.match(/^git commit(?:\s+-m\s*(["'])(.*)\1)?$/))) {
-    const msg = m && m[2] ? m[2] : "Commit " + repo.next;
-    const id = commit(msg);
-    render(id);
-    return print(`[${repo.head.type === "branch" ? repo.head.name : "HEAD détachée"} ${id}] ${msg}`, "info");
+  if (raw === "reset") {
+    history = []; repo = freshRepo(); render();
+    return print("Dépôt remis à zéro.", "info");
   }
+  if (raw === "undo") {
+    if (!history.length) return print("Rien à annuler.", "err");
+    repo = history.pop(); render();
+    return print("Dernière commande annulée.", "info");
+  }
+
+  const snapshot = JSON.stringify(repo);
+  const before = headCommit();
+  let result;
+  try {
+    result = execute(raw);
+  } catch (e) {
+    result = { err: e.message };
+  }
+  if (result && result.err) {
+    repo = JSON.parse(snapshot); // une erreur ne modifie rien
+    return print(result.err, "err");
+  }
+  if (JSON.stringify(repo) !== snapshot) {
+    history.push(JSON.parse(snapshot));
+    if (headCommit() !== before || (result && result.reflog)) {
+      repo.reflog.unshift(`${headCommit()} ${raw.replace(/^git /, "")}`);
+    }
+    render();
+  }
+  if (result && result.out) print(result.out, "info");
+}
+
+function need(ref) {
+  const id = resolve(ref);
+  if (!id) throw new Error(`fatal: référence inconnue : '${ref}'`);
+  return id;
+}
+
+function execute(raw) {
+  let m;
+
+  /* ----- commit ----- */
+  if (raw === "git commit --amend" || (m = raw.match(/^git commit --amend -m ?(["'])(.*)\1$/))) {
+    const old = repo.commits[headCommit()];
+    if (!old.parents.length) return { err: "Impossible de modifier le commit initial dans cette animation." };
+    const id = makeCommit(old.parents, m ? m[2] : old.msg, old.id);
+    moveHead(id);
+    return { out: `[${repo.head.type === "branch" ? repo.head.name : "HEAD détachée"} ${id}] ${repo.commits[id].msg}\n${old.id} a été remplacé par ${id} (le parent est le même).` };
+  }
+  if ((m = raw.match(/^git commit(?: -a)?(?: -a?m ?(["'])(.*)\1)?$/))) {
+    const msg = m[2] || "Commit " + repo.next;
+    const id = makeCommit([headCommit()], msg);
+    moveHead(id);
+    return { out: `[${repo.head.type === "branch" ? repo.head.name : "HEAD détachée"} ${id}] ${msg}` };
+  }
+
+  /* ----- lecture ----- */
   if (raw === "git log") return printLog(false);
   if (raw === "git log --oneline") return printLog(true);
   if (raw === "git status") {
-    const where = repo.head.type === "branch" ? "Sur la branche " + repo.head.name : "HEAD détachée sur " + repo.head.commit;
-    return print(where + "\nrien à valider, la copie de travail est propre", "info");
+    return { out: (repo.head.type === "branch" ? "Sur la branche " + repo.head.name : "HEAD détachée sur " + repo.head.commit)
+      + "\nrien à valider, la copie de travail est propre" };
   }
-  print(`Commande non reconnue : « ${raw} ». Tape « help ».`, "err");
+  if (raw === "git reflog") {
+    return { out: repo.reflog.map((l, i) => { const [id, ...rest] = l.split(" "); return `${id} HEAD@{${i}}: ${rest.join(" ")}`; }).join("\n") };
+  }
+
+  /* ----- branch ----- */
+  if (raw === "git branch") {
+    return { out: Object.keys(repo.branches).sort()
+      .map(n => (repo.head.type === "branch" && repo.head.name === n ? "* " : "  ") + n).join("\n") };
+  }
+  if ((m = raw.match(/^git branch -[dD] (\S+)$/))) {
+    const name = m[1];
+    if (!repo.branches[name]) return { err: `error: branche '${name}' introuvable.` };
+    if (repo.head.type === "branch" && repo.head.name === name)
+      return { err: `error: impossible de supprimer la branche '${name}' : tu es dessus.` };
+    delete repo.branches[name];
+    return { out: `Branche ${name} supprimée. Ses commits restent, mais s'ils ne sont plus atteignables, ils deviennent gris.` };
+  }
+  if ((m = raw.match(/^git branch (-f )?(\S+)(?: (\S+))?$/))) {
+    const [, force, name, start] = m;
+    if (name.startsWith("-")) return { err: `Option non gérée : ${name}` };
+    if (repo.branches[name] && !force) return { err: `fatal: une branche nommée '${name}' existe déjà` };
+    if (force && repo.head.type === "branch" && repo.head.name === name)
+      return { err: `fatal: impossible de forcer la mise à jour de la branche courante '${name}'` };
+    const target = start ? need(start) : headCommit();
+    repo.branches[name] = target;
+    return { out: force ? `Branche '${name}' déplacée sur ${target}.` : `Branche '${name}' créée sur ${target}. Tu es toujours sur ${where()}.` };
+  }
+
+  /* ----- switch / checkout ----- */
+  if ((m = raw.match(/^git (?:switch -c|checkout -b) (\S+)(?: (\S+))?$/))) {
+    const [, name, start] = m;
+    if (repo.branches[name]) return { err: `fatal: une branche nommée '${name}' existe déjà` };
+    repo.branches[name] = start ? need(start) : headCommit();
+    repo.head = { type: "branch", name };
+    return { out: `Basculement sur la nouvelle branche '${name}'`, reflog: true };
+  }
+  if ((m = raw.match(/^git (switch|checkout) (--detach )?(\S+)$/))) {
+    const [, cmd, detach, ref] = m;
+    if (repo.branches[ref] && !detach) {
+      repo.head = { type: "branch", name: ref };
+      return { out: `Basculement sur la branche '${ref}'`, reflog: true };
+    }
+    const target = need(ref);
+    if (cmd === "switch" && !detach)
+      return { err: `fatal: une branche est attendue, '${ref}' est un commit.\nAjoute --detach : git switch --detach ${ref}` };
+    repo.head = { type: "detached", commit: target };
+    return { out: `HEAD est maintenant détachée sur ${target}.\nUn commit fait ici n'appartiendra à aucune branche.`, reflog: true };
+  }
+
+  /* ----- merge ----- */
+  if ((m = raw.match(/^git merge (\S+)$/))) {
+    const target = need(m[1]);
+    const cur = headCommit();
+    if (isAncestor(target, cur)) return { out: "Déjà à jour." };
+    if (isAncestor(cur, target)) {
+      moveHead(target);
+      return { out: `Mise à jour ${cur}..${target}\nAvance rapide (fast-forward) : aucun nouveau commit.` };
+    }
+    const id = makeCommit([cur, target], `Merge ${m[1]} into ${where()}`);
+    moveHead(id);
+    return { out: `Commit de merge ${id} créé (2 parents : ${cur} et ${target}).` };
+  }
+
+  /* ----- rebase interactif ----- */
+  if ((m = raw.match(/^git rebase -i (\S+)$/))) {
+    const base = need(m[1]);
+    const list = commitsToReplay(base, headCommit());
+    if (!isAncestor(base, headCommit())) return { err: `Dans cette animation, la cible de rebase -i doit être un ancêtre de HEAD (ex. HEAD~3).` };
+    if (!list.length) return { out: "Rien à faire." };
+    openInteractive(base, list, m[1]);
+    return { out: "Fenêtre du rebase interactif ouverte…" };
+  }
+
+  /* ----- rebase ----- */
+  if ((m = raw.match(/^git rebase (\S+)(?: (\S+))?$/))) {
+    const [, upRef, branch] = m;
+    if (branch) {
+      if (!repo.branches[branch]) return { err: `fatal: branche inconnue : '${branch}'` };
+      repo.head = { type: "branch", name: branch };
+    }
+    const upstream = need(upRef);
+    const cur = headCommit();
+    if (isAncestor(upstream, cur)) return { out: `La branche courante ${where()} est à jour.`, reflog: !!branch };
+    if (isAncestor(cur, upstream)) {
+      moveHead(upstream);
+      return { out: `Avance rapide de ${where()} vers ${upstream}.` };
+    }
+    let base = upstream;
+    const list = commitsToReplay(upstream, cur);
+    const copies = list.map(id => (base = makeCommit([base], repo.commits[id].msg, id)));
+    moveHead(base);
+    return { out: `Rebase réussi : ${list.join(", ")} rejoués par-dessus ${upstream} → ${copies.join(", ")}.\nLes originaux deviennent gris : plus aucune branche ne pointe dessus.` };
+  }
+
+  /* ----- cherry-pick ----- */
+  if ((m = raw.match(/^git cherry-pick (.+)$/))) {
+    const refs = m[1].split(" ");
+    const created = [];
+    for (const ref of refs) {
+      const id = need(ref);
+      if (isAncestor(id, headCommit())) throw new Error(`error: ${id} est déjà dans l'historique de ${where()}.`);
+      if (repo.commits[id].parents.length > 1) throw new Error(`error: ${id} est un commit de merge, non géré par cherry-pick ici.`);
+      const copy = makeCommit([headCommit()], repo.commits[id].msg, id);
+      moveHead(copy);
+      created.push(copy);
+    }
+    return { out: `Copié(s) : ${created.join(", ")}` };
+  }
+
+  /* ----- reset ----- */
+  if ((m = raw.match(/^git reset(?: --(soft|mixed|hard))? (\S+)$/))) {
+    const mode = m[1] || "mixed";
+    const target = need(m[2]);
+    moveHead(target);
+    const explain = {
+      soft:  "--soft : les changements des commits annulés restent INDEXÉS (prêts à recommiter).",
+      mixed: "--mixed : les changements restent dans tes fichiers, mais NON indexés.",
+      hard:  "--hard : les changements sont SUPPRIMÉS de tes fichiers. Attention !",
+    }[mode];
+    return { out: `${where()} pointe maintenant sur ${target}.\n${explain}\nSur le graphe, les 3 modes donnent le même résultat : seule la branche recule.` };
+  }
+
+  /* ----- revert ----- */
+  if ((m = raw.match(/^git revert (\S+)$/))) {
+    const target = need(m[1]);
+    if (!repo.commits[target].parents.length) return { err: "Impossible d'annuler le commit initial." };
+    const id = makeCommit([headCommit()], `Revert "${repo.commits[target].msg}"`);
+    moveHead(id);
+    return { out: `Nouveau commit ${id} qui annule les changements de ${target}.\nL'historique n'est pas réécrit : c'est sans danger sur une branche partagée.` };
+  }
+
+  if (raw.startsWith("git push") || raw.startsWith("git pull") || raw.startsWith("git fetch") || raw.startsWith("git clone"))
+    return { err: "Les commandes distantes arrivent dans la partie 2 de l'animation." };
+
+  return { err: `Commande non reconnue : « ${raw} ». Tape « help ».` };
 }
+
+/* ================= Rebase interactif ================= */
+
+const modal = document.getElementById("modal");
+const rowsEl = document.getElementById("rows");
+let pending = null;
+
+function openInteractive(base, list, label) {
+  pending = { base, label, items: list.map(id => ({ id, action: "pick" })) };
+  document.getElementById("modal-title").textContent = `Rebase interactif sur ${label} (${base})`;
+  drawRows();
+  modal.classList.add("open");
+}
+
+function drawRows() {
+  rowsEl.innerHTML = "";
+  pending.items.forEach((it, i) => {
+    const row = document.createElement("div");
+    row.className = "row" + (it.action === "drop" ? " drop" : "");
+    row.innerHTML = `<span class="id">${it.id}</span><span class="msg"></span>`;
+    row.querySelector(".msg").textContent = repo.commits[it.id].msg;
+    const sel = document.createElement("select");
+    for (const a of ["pick", "squash", "drop"]) {
+      const o = document.createElement("option");
+      o.value = o.textContent = a;
+      if (a === it.action) o.selected = true;
+      sel.appendChild(o);
+    }
+    sel.onchange = () => { it.action = sel.value; drawRows(); };
+    const up = document.createElement("button");
+    up.textContent = "▲"; up.disabled = i === 0;
+    up.onclick = () => { [pending.items[i - 1], pending.items[i]] = [pending.items[i], pending.items[i - 1]]; drawRows(); };
+    const down = document.createElement("button");
+    down.textContent = "▼"; down.disabled = i === pending.items.length - 1;
+    down.onclick = () => { [pending.items[i + 1], pending.items[i]] = [pending.items[i], pending.items[i + 1]]; drawRows(); };
+    row.append(sel, up, down);
+    rowsEl.appendChild(row);
+  });
+}
+
+function closeInteractive() {
+  modal.classList.remove("open");
+  pending = null;
+  input.focus();
+}
+
+document.getElementById("cancel").onclick = () => {
+  print("Rebase interactif annulé.", "info");
+  closeInteractive();
+};
+
+document.getElementById("confirm").onclick = () => {
+  const snapshot = JSON.parse(JSON.stringify(repo));
+  let base = pending.base;
+  let last = null; // dernier commit créé, pour squash
+  const kept = [];
+  for (const it of pending.items) {
+    const orig = repo.commits[it.id];
+    if (it.action === "drop") continue;
+    if (it.action === "squash" && last) {
+      repo.commits[last].msg += " + " + orig.msg; // fusionné dans le précédent
+      kept[kept.length - 1] += "+" + it.id;
+      continue;
+    }
+    last = makeCommit([base], orig.msg, it.id);
+    base = last;
+    kept.push(last);
+  }
+  const unchanged = pending.items.every((it, i) => it.action === "pick" && it.id === commitsToReplay(pending.base, headCommit())[i]);
+  if (unchanged) {
+    repo = snapshot;
+    print("Aucun changement : rien à faire.", "info");
+  } else {
+    history.push(snapshot);
+    moveHead(base);
+    repo.reflog.unshift(`${headCommit()} rebase -i ${pending.label}`);
+    render();
+    print(kept.length ? `Rebase interactif terminé : ${kept.join(" → ")}` : `Rebase interactif terminé : tous les commits ont été supprimés.`, "info");
+  }
+  closeInteractive();
+};
+
+/* ================= Clavier ================= */
 
 input.addEventListener("keydown", e => {
   if (e.key === "Enter") {
-    history.push(input.value);
-    hIndex = history.length;
+    typed.push(input.value);
+    tIndex = typed.length;
     run(input.value);
     input.value = "";
-  } else if (e.key === "ArrowUp" && hIndex > 0) {
-    input.value = history[--hIndex];
+  } else if (e.key === "ArrowUp" && tIndex > 0) {
+    input.value = typed[--tIndex];
     e.preventDefault();
   } else if (e.key === "ArrowDown") {
-    hIndex = Math.min(history.length, hIndex + 1);
-    input.value = history[hIndex] || "";
+    tIndex = Math.min(typed.length, tIndex + 1);
+    input.value = typed[tIndex] || "";
   }
 });
 document.getElementById("graph-wrap").addEventListener("click", () => input.focus());
 
-/* ---------- Démarrage ---------- */
-document.getElementById("lesson").textContent = LESSON;
+/* ================= Démarrage ================= */
+
 repo = freshRepo();
 render();
-print("Bienvenue ! Tape « help » pour voir les commandes.", "info");
+print("Bienvenue ! Tape « help » pour voir toutes les commandes.\nAstuce : « undo » annule la dernière commande.", "info");
 </script>
 </body>
 </html>
